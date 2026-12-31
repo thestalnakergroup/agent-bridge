@@ -243,11 +243,12 @@ records on stderr. When deploying ECS, configure the `awslogs` driver using
 a pre-created restricted CloudWatch Logs group and the task execution role
 (`logs:CreateLogStream`, `logs:PutLogEvents` scoped to the log group/streams).
 Start with 30-day retention, subject to the approved retention policy.
-Monitor failures, latency, task state and restarts; add correlation IDs and
-task lifecycle telemetry only without including user message bodies, secrets
-or raw authorization headers. Audit log access separately, enable encryption,
-and use budget-conscious alerting. DB query logging must also avoid logging
-bound parameters/passwords or stored message bodies.
+The broker emits correlated JSON request, operation, security and lifecycle
+events without private payloads. See [structured observability](observability.md)
+for the event contract, sample Logs Insights queries and privacy controls. Audit
+log access separately, enable encryption, and use budget-conscious alerting. DB
+query logging must also avoid logging bound parameters/passwords or stored
+message bodies.
 
 ## 4. Operations
 

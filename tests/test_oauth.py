@@ -357,7 +357,9 @@ class OAuthIntegration(OAuthFixture):
             "recipient": "assignee", "body": body, "request_id": "audit-oauth-request",
         })
         self.assertEqual(result.status_code, 200, result.text)
-        self.assertEqual(self.rest(server, invalid).status_code, 401)
+        rejected = self.rest(server, invalid)
+        self.assertEqual(rejected.status_code, 401)
+        server.wait_for_request_log(rejected)
         logs = server.read_logs()
         for private in (jwt, invalid, body, "audit-oauth-request", next(iter(SUBJECTS)),
                         server.database.url, jwk_for(self.signer)["n"]):

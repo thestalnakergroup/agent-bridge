@@ -2,12 +2,13 @@
 use crate::{
     Principal,
     broker::Broker,
-    security::{PublicOrigin, audit},
+    observability::{RequestAudit, error_category},
+    security::PublicOrigin,
 };
 use anyhow::{Result, bail, ensure};
 use axum::{
     Json,
-    extract::{Extension, Path, State},
+    extract::{Extension, Path, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -27,13 +28,15 @@ fn card(name: &str, origin: &str) -> Value {
 pub async fn discover(
     State(broker): State<Broker>,
     Extension(p): Extension<Principal>,
+    Extension(audit): Extension<RequestAudit>,
     Path(target): Path<String>,
     Extension(origin): Extension<PublicOrigin>,
 ) -> Response {
     if !broker.known_peer(&p.0, &target) {
+        audit.operation("discover", Some("not_found"), None);
         return StatusCode::NOT_FOUND.into_response();
     }
-    audit(Some(&p.0), "a2a", "discover", "ok");
+    audit.operation("discover", None, None);
     Json(card(&target, &origin.0)).into_response()
 }
 fn view(v: &Value) -> Value {
@@ -201,17 +204,23 @@ fn err(id: Value, code: i64, message: &str) -> Value {
 pub async fn rpc(
     State(broker): State<Broker>,
     Extension(p): Extension<Principal>,
+    Extension(audit): Extension<RequestAudit>,
     Path(target): Path<String>,
     headers: HeaderMap,
-    Json(req): Json<Value>,
-) -> Json<Value> {
+    req: std::result::Result<Json<Value>, JsonRejection>,
+) -> Response {
+    let Json(req) = match req {
+        Ok(req) => req,
+        Err(e) => {
+            audit.operation("rpc", Some("invalid_input"), None);
+            return e.into_response();
+        }
+    };
     let id = req["id"].clone();
     if req["jsonrpc"] != "2.0" || !(id.is_string() || id.is_number()) || !req["method"].is_string()
     {
-        return Json(err(Value::Null, -32600, "Invalid request"));
-    }
-    if headers.get("a2a-version").and_then(|v| v.to_str().ok()) != Some("1.0") {
-        return Json(err(id, -32009, "Only A2A-Version 1.0 is supported"));
+        audit.operation("rpc", Some("invalid_request"), None);
+        return Json(err(Value::Null, -32600, "Invalid request")).into_response();
     }
     let method = req["method"].as_str().unwrap_or("").to_owned();
     let action = match method.as_str() {
@@ -221,20 +230,18 @@ pub async fn rpc(
         "CancelTask" => "CancelTask",
         _ => "unknown",
     };
-    let agent = p.0.clone();
+    if headers.get("a2a-version").and_then(|v| v.to_str().ok()) != Some("1.0") {
+        audit.operation(action, Some("unsupported_version"), None);
+        return Json(err(id, -32009, "Only A2A-Version 1.0 is supported")).into_response();
+    }
     let params = req.get("params").cloned().unwrap_or(json!({}));
     let result =
         tokio::task::spawn_blocking(move || call(&broker, &p.0, &target, &method, params)).await;
-    audit(
-        Some(&agent),
-        "a2a",
-        action,
-        if matches!(&result, Ok(Ok(_))) {
-            "ok"
-        } else {
-            "error"
-        },
-    );
+    match &result {
+        Ok(Ok(v)) => audit.operation(action, None, Some(v)),
+        Ok(Err(e)) => audit.operation(action, Some(error_category(e)), None),
+        Err(_) => audit.operation(action, Some("worker"), None),
+    }
     Json(match result {
         Ok(Ok(result)) => json!({"jsonrpc":"2.0","id":id,"result":result}),
         Ok(Err(e)) => {
@@ -262,4 +269,5 @@ pub async fn rpc(
         }
         Err(_) => err(id, -32603, "Worker failed"),
     })
+    .into_response()
 }

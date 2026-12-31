@@ -34,7 +34,8 @@ def allocate_port(address="127.0.0.1"):
 
 class Server:
     def __init__(self, overrides=None, *, file_credentials=False, credential_mode=0o600,
-                 database_tls=False, database_host=None, database=None, tokens=None):
+                 database_tls=False, database_host=None, database=None, tokens=None,
+                 stderr_pipe=False):
         self.tmp = tempfile.TemporaryDirectory(prefix="bridge-security-")
         self.directory = Path(self.tmp.name)
         self.owns_database = database is None
@@ -84,12 +85,14 @@ class Server:
                 self.env[key] = value
         self.log_path = self.directory / "stderr.log"
         self.log = self.log_path.open("wb")
+        self.stderr_pipe = stderr_pipe
         self.client = httpx.Client(trust_env=False, timeout=15)
         self.start()
 
     def start(self):
         self.process = subprocess.Popen(
-            [str(BINARY)], env=self.env, stdout=subprocess.DEVNULL, stderr=self.log
+            [str(BINARY)], env=self.env, stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE if self.stderr_pipe else self.log
         )
 
     def wait_ready(self, *, host=None):
@@ -111,6 +114,24 @@ class Server:
     def read_logs(self):
         return self.log_path.read_text(errors="replace")
 
+    def wait_for_request_log(self, response, timeout=5):
+        """Wait for asynchronous audit delivery without requiring synchronous stderr I/O."""
+        rid = response.headers["X-Request-ID"]
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            for line in self.read_logs().splitlines(keepends=True):
+                if not line.endswith("\n"):
+                    continue
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if (isinstance(record, dict) and record.get("request_id") == rid
+                        and record.get("event") == "request"):
+                    return
+            time.sleep(.02)
+        raise AssertionError(f"Missing request completion audit for {rid}")
+
     def stop_process(self):
         if self.process.poll() is None:
             self.process.terminate()
@@ -128,6 +149,8 @@ class Server:
     def stop(self):
         self.stop_process()
         self.log.close()
+        if self.process.stderr is not None:
+            self.process.stderr.close()
         self.client.close()
         try:
             if self.owns_database:
@@ -448,6 +471,7 @@ class SecurityIntegration(unittest.TestCase):
             }
         })
         self.assertFalse(mcp.json()["result"]["isError"], mcp.text)
+        server.wait_for_request_log(mcp)
         logs = server.read_logs()
         for secret in [*server.tokens.values(), server.database.url, title, body, request_id, canary,
                        "AUDIT_INVALID_SECRET", created.json()["task_id"],

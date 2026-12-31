@@ -2,18 +2,20 @@ mod a2a;
 mod broker;
 mod database;
 mod oauth;
+mod observability;
 mod postgres_adapter;
 mod security;
 use anyhow::Result;
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Extension, Path, State},
+    extract::{DefaultBodyLimit, Extension, Path, State, rejection::JsonRejection},
     http::{StatusCode, request::Parts},
     middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use broker::Broker;
+use observability::{RequestAudit, error_category, lifecycle, start_logging, stop_logging};
 use postgres_adapter::PostgresAdapter;
 use rmcp::{
     ErrorData, ServerHandler,
@@ -27,7 +29,7 @@ use rmcp::{
         StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
     },
 };
-use security::{Principal, Security, audit, authorize, tool_action};
+use security::{Principal, Security, authorize, tool_action};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -126,16 +128,25 @@ impl ServerHandler for AgentServer {
         let broker = self.broker.clone();
         let name = request.name.into_owned();
         let args = Value::Object(request.arguments.unwrap_or_default());
-        let agent = principal.0.clone();
         let action = tool_action(&name);
-        let result = tokio::task::spawn_blocking(move || broker.call(&principal.0, &name, args))
-            .await
-            .map_err(|_| ErrorData::internal_error("Worker failed", None))?;
-        audit(
-            Some(&agent),
-            "mcp",
+        let audit = ctx
+            .extensions
+            .get::<Parts>()
+            .and_then(|p| p.extensions.get::<RequestAudit>())
+            .ok_or_else(|| ErrorData::internal_error("Missing request context", None))?;
+        let result =
+            tokio::task::spawn_blocking(move || broker.call(&principal.0, &name, args)).await;
+        let result = match result {
+            Ok(r) => r,
+            Err(_) => {
+                audit.operation(action, Some("worker"), None);
+                return Err(ErrorData::internal_error("Worker failed", None));
+            }
+        };
+        audit.operation(
             action,
-            if result.is_ok() { "ok" } else { "error" },
+            result.as_ref().err().map(error_category),
+            result.as_ref().ok(),
         );
         let result = match result {
             Ok(v) => CallToolResult::structured(v),
@@ -147,22 +158,24 @@ impl ServerHandler for AgentServer {
 async fn rest(
     State(broker): State<Broker>,
     Extension(principal): Extension<Principal>,
+    Extension(audit): Extension<RequestAudit>,
     Path(name): Path<String>,
-    Json(args): Json<Value>,
+    args: std::result::Result<Json<Value>, JsonRejection>,
 ) -> Response {
     let action = tool_action(&name);
-    let agent = principal.0.clone();
+    let Json(args) = match args {
+        Ok(args) => args,
+        Err(e) => {
+            audit.operation(action, Some("invalid_input"), None);
+            return e.into_response();
+        }
+    };
     let result = tokio::task::spawn_blocking(move || broker.call(&principal.0, &name, args)).await;
-    audit(
-        Some(&agent),
-        "rest",
-        action,
-        if matches!(&result, Ok(Ok(_))) {
-            "ok"
-        } else {
-            "error"
-        },
-    );
+    match &result {
+        Ok(Ok(v)) => audit.operation(action, None, Some(v)),
+        Ok(Err(e)) => audit.operation(action, Some(error_category(e)), None),
+        Err(_) => audit.operation(action, Some("worker"), None),
+    }
     match result {
         Ok(Ok(v)) => Json(v).into_response(),
         Ok(Err(e)) => (
@@ -177,35 +190,69 @@ async fn rest(
             .into_response(),
     }
 }
-#[tokio::main]
-async fn main() -> Result<()> {
-    let security = Security::load()?;
+fn main() -> std::process::ExitCode {
+    if !start_logging() {
+        return std::process::ExitCode::FAILURE;
+    }
+    // Rust's default panic hook prints arbitrary panic payloads. Do not send
+    // potentially sensitive values to the service's audit stream.
+    std::panic::set_hook(Box::new(|_| lifecycle("failure", "error", Some("panic"))));
+    lifecycle("startup", "ok", None);
+    // The blocking postgres driver owns its own Tokio runtime. Keep one
+    // Broker reference outside the HTTP runtime until all request/session
+    // tasks are dropped, then release the pool on this synchronous thread.
+    let mut broker_guard = None;
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            lifecycle("failure", "error", Some("runtime_startup"));
+            stop_logging();
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(run(&mut broker_guard));
+    drop(runtime);
+    drop(broker_guard);
+    let status = match result {
+        Ok(()) => {
+            lifecycle("stopped", "ok", None);
+            std::process::ExitCode::SUCCESS
+        }
+        Err(category) => {
+            lifecycle("failure", "error", Some(category));
+            std::process::ExitCode::FAILURE
+        }
+    };
+    stop_logging();
+    status
+}
+async fn run(broker_guard: &mut Option<Broker>) -> std::result::Result<(), &'static str> {
+    let security = Security::load().map_err(|_| "security_configuration")?;
     // Complete validation and database migration before accepting connections.
-    let tools = Arc::new(load_tools(security.oauth_enabled())?);
+    let tools = Arc::new(load_tools(security.oauth_enabled()).map_err(|_| "tool_configuration")?);
     let agents = security.agents();
     let backend = match std::env::var("BRIDGE_STORAGE_ADAPTER") {
         Ok(value) => value,
         Err(std::env::VarError::NotPresent) => "postgres".to_owned(),
-        Err(_) => anyhow::bail!("Invalid BRIDGE_STORAGE_ADAPTER"),
+        Err(_) => return Err("storage_configuration"),
     };
-    anyhow::ensure!(
-        backend == "postgres",
-        "Unsupported storage adapter; available: postgres"
-    );
+    if backend != "postgres" {
+        return Err("storage_configuration");
+    }
     let broker = tokio::task::spawn_blocking(move || {
         let adapter = PostgresAdapter::new(database::connect()?, agents.clone())?;
         Broker::new(adapter, agents)
     })
     .await
-    .map_err(|_| database::DatabaseError)??;
-    let listener = match tokio::net::TcpListener::bind(security.addr).await {
-        Ok(listener) => listener,
-        Err(error) => {
-            tokio::task::spawn_blocking(move || drop(broker)).await?;
-            return Err(error.into());
-        }
-    };
-    let final_broker = broker.clone();
+    .map_err(|_| "database_worker")?
+    .map_err(|_| "database_startup")?;
+    *broker_guard = Some(broker.clone());
+    let listener = tokio::net::TcpListener::bind(security.addr)
+        .await
+        .map_err(|_| "listener")?;
     let server = AgentServer {
         broker: broker.clone(),
         tools,
@@ -240,13 +287,11 @@ async fn main() -> Result<()> {
         .with_state(broker)
         .layer(DefaultBodyLimit::max(65536))
         .layer(middleware::from_fn_with_state(security.clone(), authorize));
-    eprintln!("Agent Bridge listening on {}", security.addr);
-    let result = axum::serve(listener, app)
+    lifecycle("ready", "ok", None);
+    axum::serve(listener, app)
         .with_graceful_shutdown(shutdown())
-        .await;
-    tokio::task::spawn_blocking(move || drop(final_broker)).await?;
-    result?;
-    Ok(())
+        .await
+        .map_err(|_| "server")
 }
 
 async fn shutdown() {
@@ -258,8 +303,10 @@ async fn shutdown() {
                 _ = tokio::signal::ctrl_c() => {},
                 _ = terminate.recv() => {},
             }
+            lifecycle("shutdown", "ok", None);
             return;
         }
     }
     let _ = tokio::signal::ctrl_c().await;
+    lifecycle("shutdown", "ok", None);
 }

@@ -127,7 +127,7 @@ struct Claims {
 }
 pub enum OAuthResult {
     Authenticated(String),
-    InsufficientScope,
+    InsufficientScope(String),
     Invalid,
 }
 
@@ -372,7 +372,7 @@ impl OAuth {
             .as_deref()
             .is_some_and(|scope| scope.split(' ').any(|s| s == SCOPE))
         {
-            return OAuthResult::InsufficientScope;
+            return OAuthResult::InsufficientScope(agent.clone());
         }
         OAuthResult::Authenticated(agent.clone())
     }
