@@ -36,8 +36,7 @@ Record only test names/results, not token material or request bodies.
 
 Do not change a deployed identity service for this gate. Rehearse the same
 pinned version in a disposable environment with a dedicated realm, using the
-configuration in [connector enrollment](connector-enrollment.md). An actual
-26.3.x run and a security review of that pinned deployment are still required.
+configuration in [connector enrollment](connector-enrollment.md). Both a 26.3.3 baseline and a 26.8.4 experimental candidate have been rehearsed locally below. A security review and tests against the approved issuer configuration are still required.
 
 The following read-only commands are for an already approved **test** issuer
 and test Bridge HTTPS endpoint, not production. Replace placeholder hostnames
@@ -164,6 +163,52 @@ Gate B remains incomplete; do not proceed to public or hosted enrollment
 as though the issuer passed the resource-indicator requirement. Resolve
 issuer compatibility through an explicitly approved provider/version plan,
 then repeat Gate B and Gate C.
+
+### Verified experimental candidate result (2026-12-31)
+
+The official Keycloak 26.8.4 distribution was run with Java 21, on loopback
+with disposable local storage. The lab enabled `--features=resource-indicators`
+(Keycloak reported the feature as experimental v1). The resource server client
+used the placeholder URL as its client ID and `resource_url` attribute. A
+separate pre-registered public OIDC client used authorization code + PKCE S256
+and an optional `bridge:access` scope with an Audience mapper targeting that
+resource server client. No other identity service or account was used.
+
+| Check | Observed result |
+| --- | --- |
+| Correct resource, requested Bridge scope and valid verifier | Issued access token: `typ=at+jwt`, `alg=RS256`, signing key ID and subject present, matching test issuer, exact Bridge audience, `bridge:access`, 300-second lifetime. Refresh token supplied. |
+| Unregistered resource in both authorization and token requests | Token endpoint returned HTTP 400 `invalid_target`. The authorization phase issued a code in this configuration; it did not reject the target before login. |
+| Correct resource during authorization, wrong resource during token exchange | Token endpoint returned HTTP 400 `invalid_target`. |
+| No resource during authorization, correct resource supplied during token exchange | Token endpoint returned HTTP 400 `invalid_target`. |
+| No resource during either authorization or token request | Issued the same Bridge audience and scope (mapped by client scope). |
+| Correct resource during authorization, no resource at token endpoint | Issued the expected Bridge audience and scope. |
+| Correct resource but Bridge scope omitted | Token endpoint returned HTTP 400 `invalid_target`. |
+| PKCE method/challenge omitted | Authorization callback returned `invalid_request`. |
+| Incorrect PKCE verifier | Token endpoint returned HTTP 400 `invalid_grant`. |
+| Refresh requested with incorrect resource | HTTP 400 `invalid_target`. |
+| Refresh requested with correct or omitted resource | Issued token with expected Bridge audience, scope and token type. |
+
+This provides evidence that explicitly incorrect and mismatched resource
+indicators are enforced in the experimental candidate; the 26.3.3 baseline
+ignored them. Omission behavior is separate: resource indicators are optional
+in base RFC 8707, and the pre-registered client audience mapper can still
+grant a resource-specific audience without the parameter. Current MCP clients
+must include it. The lab did not demonstrate a policy enforcing the presence
+of the parameter on every request; if such enforcement is an operator
+requirement, that remains open.
+
+This is **not** a production recommendation, full conformance certification,
+live Bridge signature validation against Keycloak, deployed HTTPS test or
+evidence of actual ChatGPT/Dot or Muse enrollment. Only pre-registration was
+tested; no CIMD/DCR, confidential hosted client, live key rotation, production
+revocation, or operator policy was verified. The loopback issuer was stopped
+and all disposable files, synthetic credentials and keys deleted.
+
+Gate B's explicit target and mismatch checks passed for this isolated
+experimental configuration, while overall issuer/production readiness
+remains incomplete. Do not upgrade or change production feature flags without
+an approved security and operational review. Repeat the preflight against
+the approved configuration before proceeding to Gate C.
 
 ## Gate C: approved end-to-end host pilot (not run by this checklist)
 

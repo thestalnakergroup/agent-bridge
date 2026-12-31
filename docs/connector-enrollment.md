@@ -150,7 +150,8 @@ Use an isolated identity tenant and avoid custom login/token issuance. Configure
 ### Preferred issuer: Keycloak, dedicated realm
 
 If an organization already operates Keycloak, use a dedicated realm rather than
-adding another identity service. The following plan uses **Keycloak 26.3.x as a lab compatibility baseline** and is intended only for an isolated synthetic rehearsal first.
+adding another identity service. The following plan uses **Keycloak 26.3.x as a comparison baseline** and
+**26.8.4 as an experimental candidate** for isolated synthetic testing.
 Do not modify or upgrade the production identity service, existing realms,
 production applications or their credentials as part of this rehearsal.
 
@@ -162,12 +163,12 @@ describes resource indicators and CIMD as experimental. Therefore a 26.3.x deplo
 candidate for Bridge's strict JWT verification with a pre-registered,
 resource-specific client, **not a confirmed implementation of the current
 MCP OAuth resource-indicator flow**. A hardcoded audience mapper is not RFC 8707
-support. Do not claim current standards compliance, enable experimental
-features or change the pinned version to work around this gate. The actual host
+support. Do not claim current standards compliance or enable experimental
+features/change the pinned version on a deployed service to work around this gate. The actual host
 could refuse enrollment, and an issuer upgrade would require a separate
 security review and explicit approval.
 
-For a disposable realm named `agent-bridge`, use the following configuration
+For a disposable 26.3.x baseline realm named `agent-bridge`, use the following configuration
 in the Keycloak administrator console after local rehearsal is approved:
 
 1. Create an isolated realm with user registration disabled. Create synthetic
@@ -226,6 +227,52 @@ Primary references:
 [Keycloak release notes (MCP/resource-indicator limitations)](https://www.keycloak.org/docs/latest/release_notes/index),
 [Keycloak current MCP configuration](https://www.keycloak.org/securing-apps/mcp-authz-server),
 [Keycloak 26.8 agent delegation feature maturity](https://www.keycloak.org/2026/12/keycloak-as-authorization-server-for-multi-hop-delegation).
+
+### Keycloak 26.8.4 candidate: experimental resource indicators
+
+An isolated synthetic rehearsal of Keycloak 26.8.4 successfully rejected
+incorrect explicit resource indicators and mismatches at the token endpoint.
+This is evidence for an upgrade candidate, not authorization to upgrade a
+deployed service or enable experimental features in production.
+
+In a **disposable** Keycloak 26.8.4 realm, follow the baseline configuration
+above with these changes, as documented in the
+[official Keycloak MCP guide](https://www.keycloak.org/securing-apps/mcp-authz-server):
+
+- Start only the isolated lab with `--features=resource-indicators`. Keycloak
+  reports this feature as experimental (`resource-indicators:v1`).
+- Register the Bridge resource server as a separate OIDC client; use the exact
+  canonical HTTPS URL (e.g. `https://bridge.example.invalid/mcp`) as client ID
+  and configure its `resource_url` client attribute to the same URL, using
+  an authorized realm import or Admin API. Disable its interactive and
+  service-account grants; it is a resource server, not a login client.
+- Keep a separate pre-registered relying-party client with authorization-code
+  + PKCE S256, explicit callback, access-token header type and signing
+  configuration. On its optional `bridge:access` client scope, use an
+  Audience mapper whose **Included Client Audience** targets the resource
+  server client, rather than the baseline custom audience string. Restrict
+  the scope to approved users and clients exactly as above.
+- Send the exact resource URL on the authorization **and** token requests.
+  [RFC 8707](https://www.rfc-editor.org/rfc/rfc8707.html) permits omission in
+  general OAuth; current [MCP authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization)
+  requires the MCP client to send it. An explicitly wrong target or a
+  mismatched token request must fail. Verify refresh, and verify that the
+  audience in the resulting JWT is precisely the Bridge resource.
+
+In the actual 26.8.4 lab, a wrong explicit resource at authorization/token
+exchange or a mismatch at the token endpoint returned `invalid_target`
+from the token endpoint. A correctly bound token and refresh had the
+expected Bridge audience, scope and token type. The pre-registered audience
+mapper also allowed tokens when the resource was omitted; this is not
+evidence of strict mandatory parameter enforcement. See the complete
+[observed preflight results](connector-preflight.md#verified-experimental-candidate-result-2026-12-31).
+
+The feature is still experimental, and the lab used loopback HTTP, not a
+deployed HTTPS issuer or Bridge, nor actual ChatGPT/Dot or Muse. Production
+adoption requires a separate upgrade/security review and explicit approval,
+including the issuer's support obligations, client policy, omitted-parameter
+behavior, callback/refresh support, deployed signature validation and
+revocation. Do not change a live server's feature flags based on this result.
 
 An alternative issuer can be evaluated separately if the pinned Keycloak release
 cannot satisfy a host. Do not weaken Bridge's JWT verifier or quietly switch to
