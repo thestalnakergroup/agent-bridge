@@ -1,0 +1,230 @@
+{
+  "family": "${TASK_FAMILY}",
+  "executionRoleArn": "${EXECUTION_ROLE_ARN}",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": [
+    "FARGATE"
+  ],
+  "cpu": "256",
+  "memory": "1024",
+  "runtimePlatform": {
+    "cpuArchitecture": "X86_64",
+    "operatingSystemFamily": "LINUX"
+  },
+  "volumes": [
+    {
+      "name": "runtime-secrets"
+    }
+  ],
+  "containerDefinitions": [
+    {
+      "name": "credential-init",
+      "image": "${APP_IMAGE}",
+      "essential": false,
+      "user": "0",
+      "readonlyRootFilesystem": true,
+      "entryPoint": [
+        "/bin/sh",
+        "-ec"
+      ],
+      "command": [
+        "umask 077\ncase \"$DATABASE_URL_VALUE\" in\n  postgresql://agent_bridge_app:*@\"$EXPECTED_DB_HOST\":5432/agent_bridge\\?sslmode=verify-full) ;;\n  *) printf '%s\\n' 'Database URL does not match approved database/role/endpoint/TLS mode' >&2; exit 1 ;;\nesac\ntest -n \"$DATABASE_CA_VALUE\" && test -n \"$OAUTH_JWKS_VALUE\" && test -n \"$OAUTH_SUBJECTS_VALUE\"\nmkdir -p /run/bridge-secrets\nprintf '%s' \"$DATABASE_URL_VALUE\" > /run/bridge-secrets/database-url\nprintf '%s' \"$DATABASE_CA_VALUE\" > /run/bridge-secrets/rds-ca.pem\nprintf '%s' \"$OAUTH_JWKS_VALUE\" > /run/bridge-secrets/jwks.json\nprintf '%s' \"$OAUTH_SUBJECTS_VALUE\" > /run/bridge-secrets/subjects.json\nif [ \"$AUTH_MODE\" = mixed ]; then\n  test -n \"$TOKENS_VALUE\"\n  printf '%s' \"$TOKENS_VALUE\" > /run/bridge-secrets/tokens.json\nfi\nchmod 0600 /run/bridge-secrets/*\nchown -R 10001:10001 /run/bridge-secrets\nchmod 0700 /run/bridge-secrets\nunset DATABASE_URL_VALUE DATABASE_CA_VALUE OAUTH_JWKS_VALUE OAUTH_SUBJECTS_VALUE TOKENS_VALUE"
+      ],
+      "environment": [
+        {
+          "name": "AUTH_MODE",
+          "value": "${AUTH_MODE}"
+        },
+        {
+          "name": "EXPECTED_DB_HOST",
+          "value": "${DB_HOST}"
+        }
+      ],
+      "secrets": [
+        {
+          "name": "DATABASE_URL_VALUE",
+          "valueFrom": "${RUNTIME_SECRET_ARN}:database_url::"
+        },
+        {
+          "name": "DATABASE_CA_VALUE",
+          "valueFrom": "${RUNTIME_SECRET_ARN}:database_ca_pem::"
+        },
+        {
+          "name": "OAUTH_JWKS_VALUE",
+          "valueFrom": "${RUNTIME_SECRET_ARN}:oauth_jwks::"
+        },
+        {
+          "name": "OAUTH_SUBJECTS_VALUE",
+          "valueFrom": "${RUNTIME_SECRET_ARN}:oauth_subjects::"
+        }
+      ],
+      "mountPoints": [
+        {
+          "sourceVolume": "runtime-secrets",
+          "containerPath": "/run/bridge-secrets",
+          "readOnly": false
+        }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "${LOG_GROUP}",
+          "awslogs-region": "${AWS_REGION}",
+          "awslogs-stream-prefix": "ecs",
+          "mode": "non-blocking",
+          "max-buffer-size": "10m"
+        }
+      }
+    },
+    {
+      "name": "bridge",
+      "image": "${APP_IMAGE}",
+      "essential": true,
+      "user": "10001:10001",
+      "readonlyRootFilesystem": true,
+      "linuxParameters": {
+        "capabilities": {
+          "drop": [
+            "ALL"
+          ]
+        },
+        "initProcessEnabled": true
+      },
+      "portMappings": [
+        {
+          "containerPort": 8765,
+          "protocol": "tcp"
+        }
+      ],
+      "dependsOn": [
+        {
+          "containerName": "credential-init",
+          "condition": "SUCCESS"
+        }
+      ],
+      "mountPoints": [
+        {
+          "sourceVolume": "runtime-secrets",
+          "containerPath": "/run/bridge-secrets",
+          "readOnly": true
+        }
+      ],
+      "environment": [
+        {
+          "name": "PORT",
+          "value": "8765"
+        },
+        {
+          "name": "BRIDGE_BIND_ADDR",
+          "value": "0.0.0.0"
+        },
+        {
+          "name": "BRIDGE_PUBLIC_URL",
+          "value": "https://${PUBLIC_HOST}"
+        },
+        {
+          "name": "BRIDGE_ALLOWED_HOSTS",
+          "value": "${PUBLIC_HOST},${PUBLIC_HOST}:443,127.0.0.1:8765"
+        },
+        {
+          "name": "BRIDGE_ALLOW_INSECURE_LOCAL_HTTP",
+          "value": "false"
+        },
+        {
+          "name": "BRIDGE_ALLOW_INSECURE_DB",
+          "value": "false"
+        },
+        {
+          "name": "BRIDGE_STORAGE_ADAPTER",
+          "value": "postgres"
+        },
+        {
+          "name": "DATABASE_URL_FILE",
+          "value": "/run/bridge-secrets/database-url"
+        },
+        {
+          "name": "DATABASE_CA_FILE",
+          "value": "/run/bridge-secrets/rds-ca.pem"
+        },
+        {
+          "name": "DB_POOL_SIZE",
+          "value": "${DB_POOL_SIZE}"
+        },
+        {
+          "name": "BRIDGE_AUTH_MODE",
+          "value": "${AUTH_MODE}"
+        },
+        {
+          "name": "BRIDGE_OAUTH_ISSUER",
+          "value": "${OAUTH_ISSUER}"
+        },
+        {
+          "name": "BRIDGE_OAUTH_JWKS_FILE",
+          "value": "/run/bridge-secrets/jwks.json"
+        },
+        {
+          "name": "BRIDGE_OAUTH_SUBJECTS_FILE",
+          "value": "/run/bridge-secrets/subjects.json"
+        }
+      ],
+      "healthCheck": {
+        "command": [
+          "CMD-SHELL",
+          "curl --fail --silent --max-time 2 http://127.0.0.1:8765/healthz >/dev/null || exit 1"
+        ],
+        "interval": 30,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 60
+      },
+      "stopTimeout": 30,
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "${LOG_GROUP}",
+          "awslogs-region": "${AWS_REGION}",
+          "awslogs-stream-prefix": "ecs",
+          "mode": "non-blocking",
+          "max-buffer-size": "10m"
+        }
+      }
+    },
+    {
+      "name": "health",
+      "image": "caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0",
+      "essential": true,
+      "user": "10002:10002",
+      "linuxParameters": {
+        "capabilities": {
+          "drop": [
+            "ALL"
+          ]
+        },
+        "initProcessEnabled": true
+      },
+      "portMappings": [
+        {
+          "containerPort": 8766,
+          "protocol": "tcp"
+        }
+      ],
+      "entryPoint": [
+        "/bin/sh",
+        "-ec"
+      ],
+      "command": [
+        "printf '%s' '{\n  admin off\n  persist_config off\n  auto_https off\n}\nhttp://:8766 {\n  @health {\n    method GET\n    path /healthz\n  }\n  handle @health {\n    reverse_proxy 127.0.0.1:8765 {\n      header_up Host 127.0.0.1:8765\n    }\n  }\n  handle {\n    respond 404\n  }\n}' > /tmp/Caddyfile; exec caddy run --config /tmp/Caddyfile --adapter caddyfile"
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "${LOG_GROUP}",
+          "awslogs-region": "${AWS_REGION}",
+          "awslogs-stream-prefix": "ecs",
+          "mode": "non-blocking",
+          "max-buffer-size": "10m"
+        }
+      }
+    }
+  ]
+}
