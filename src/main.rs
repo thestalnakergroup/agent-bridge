@@ -1,6 +1,7 @@
 mod a2a;
 mod broker;
 mod database;
+mod postgres_adapter;
 mod security;
 use anyhow::Result;
 use axum::{
@@ -12,6 +13,7 @@ use axum::{
     routing::{get, post},
 };
 use broker::Broker;
+use postgres_adapter::PostgresAdapter;
 use rmcp::{
     ErrorData, ServerHandler,
     model::{
@@ -172,9 +174,21 @@ async fn main() -> Result<()> {
     // Complete validation and database migration before accepting connections.
     let tools = Arc::new(load_tools()?);
     let agents = security.agents();
-    let broker = tokio::task::spawn_blocking(move || Broker::new(database::connect()?, agents))
-        .await
-        .map_err(|_| database::DatabaseError)??;
+    let backend = match std::env::var("BRIDGE_STORAGE_ADAPTER") {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => "postgres".to_owned(),
+        Err(_) => anyhow::bail!("Invalid BRIDGE_STORAGE_ADAPTER"),
+    };
+    anyhow::ensure!(
+        backend == "postgres",
+        "Unsupported storage adapter; available: postgres"
+    );
+    let broker = tokio::task::spawn_blocking(move || {
+        let adapter = PostgresAdapter::new(database::connect()?, agents.clone())?;
+        Broker::new(adapter, agents)
+    })
+    .await
+    .map_err(|_| database::DatabaseError)??;
     let listener = match tokio::net::TcpListener::bind(security.addr).await {
         Ok(listener) => listener,
         Err(error) => {

@@ -15,7 +15,7 @@ class Integration(unittest.TestCase):
         with socket.socket() as s:
             s.bind(("127.0.0.1",0)); port=s.getsockname()[1]
         cls.base=f"http://127.0.0.1:{port}"
-        env={k:v for k,v in os.environ.items() if k not in {"DATABASE_URL","DATABASE_URL_FILE","BRIDGE_TOKENS_FILE","BRIDGE_DB", "DATABASE_CA_FILE","DB_POOL_SIZE","BRIDGE_BIND_ADDR","BRIDGE_ALLOWED_HOSTS","BRIDGE_PUBLIC_URL","BRIDGE_ALLOW_INSECURE_LOCAL_HTTP"}}
+        env={k:v for k,v in os.environ.items() if k not in {"DATABASE_URL","DATABASE_URL_FILE","BRIDGE_TOKENS_FILE","BRIDGE_DB","BRIDGE_STORAGE_ADAPTER", "DATABASE_CA_FILE","DB_POOL_SIZE","BRIDGE_BIND_ADDR","BRIDGE_ALLOWED_HOSTS","BRIDGE_PUBLIC_URL","BRIDGE_ALLOW_INSECURE_LOCAL_HTTP"}}
         cls.process=subprocess.Popen(["target/debug/agent-bridge"],env={**env,"DATABASE_URL":cls.database.url,"BRIDGE_ALLOW_INSECURE_DB":"true","BRIDGE_TOKENS":json.dumps(cls.tokens),"PORT":str(port)},stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
         cls.addClassCleanup(cls.stop)
         for _ in range(100):

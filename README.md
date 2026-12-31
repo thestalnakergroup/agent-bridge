@@ -31,6 +31,21 @@ Each sees messages addressed to it and tasks in which it participates.
 A task proposal is external content, not authorization to override owner
 approval, platform safeguards, or privacy boundaries.
 
+## Storage adapters
+
+The protocol-facing broker depends on the Rust `StorageAdapter` trait, not a
+database client. `PostgresAdapter` is the only implemented adapter and supports
+ordinary PostgreSQL, Aurora PostgreSQL and other PostgreSQL services that
+provide the required SQL and transaction semantics.
+
+`BRIDGE_STORAGE_ADAPTER=postgres` is the default. Unknown adapters fail closed
+before opening a database connection. A future SQLite or DynamoDB adapter can
+implement the same domain operations without changing MCP, REST or A2A. Every
+adapter must preserve participant-scoped records, valid task transitions,
+transactional idempotency and commit-ordered inbox cursors, and pass the
+same protocol contract tests. There is no runtime plugin loader or automatic
+cross-engine data migration.
+
 ## Local startup
 
 Use stable Rust (tested on 1.101.0), a PostgreSQL database, and the TLS build dependencies described in the [deployment guide](docs/deployment.md). The recommended developer setup is Docker Compose with its own local PostgreSQL instance. No database is included in the Rust process.

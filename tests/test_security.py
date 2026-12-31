@@ -22,7 +22,7 @@ CONFIG_KEYS = {
     "BRIDGE_TOKENS", "BRIDGE_TOKENS_FILE", "BRIDGE_BIND_ADDR",
     "BRIDGE_ALLOWED_HOSTS", "BRIDGE_PUBLIC_URL", "BRIDGE_ALLOW_INSECURE_LOCAL_HTTP",
     "BRIDGE_DB", "PORT", "DATABASE_URL", "DATABASE_URL_FILE",
-    "BRIDGE_ALLOW_INSECURE_DB", "DATABASE_CA_FILE", "DB_POOL_SIZE", "BRIDGE_DB_CA_FILE",
+    "BRIDGE_ALLOW_INSECURE_DB", "BRIDGE_STORAGE_ADAPTER", "DATABASE_CA_FILE", "DB_POOL_SIZE", "BRIDGE_DB_CA_FILE",
 }
 
 
@@ -576,6 +576,7 @@ class DeploymentConfig(unittest.TestCase):
 
     def test_invalid_database_configuration_exits_before_listening(self):
         for overrides in [
+            {"BRIDGE_STORAGE_ADAPTER": "sqlite"},
             {"DATABASE_URL": None},
             {"BRIDGE_ALLOW_INSECURE_DB": None},
             {"DATABASE_URL": "postgresql://test:INVALID_DB_SECRET@example.invalid/postgres?sslmode=disable"},
