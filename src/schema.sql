@@ -13,3 +13,8 @@ CREATE INDEX IF NOT EXISTS messages_recipient_seq ON messages(recipient,seq);
 CREATE INDEX IF NOT EXISTS messages_task_seq ON messages(task_id,seq);
 CREATE INDEX IF NOT EXISTS tasks_sender ON tasks(sender,updated);
 CREATE INDEX IF NOT EXISTS tasks_recipient ON tasks(recipient,updated);
+CREATE TABLE IF NOT EXISTS task_contexts(
+ task_id TEXT PRIMARY KEY REFERENCES tasks(id), context_id TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS task_context_id ON task_contexts(context_id);
+CREATE TABLE IF NOT EXISTS external_message_ids(
+ internal_id TEXT PRIMARY KEY REFERENCES messages(id), external_id TEXT NOT NULL);
