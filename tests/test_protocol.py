@@ -64,4 +64,45 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.rest("agent_b","send_message",sender="agent_a",recipient="unrelated",body="Spoof",request_id="spoof").status_code,400)
         self.assertEqual(httpx.post(self.base+"/api/v1/whoami",json={},trust_env=False,headers={"Authorization":"Bearer "+self.tokens["agent_b"],"Origin":"https://untrusted.invalid"}).status_code,403)
 
+    def test_z_a2a_cross_transport(self):
+        def rpc(agent,target,method,params,version="1.0"):
+            r=httpx.post(self.base+"/agents/"+target+"/a2a",json={"jsonrpc":"2.0","id":1,"method":method,"params":params},trust_env=False,headers={"Authorization":"Bearer "+self.tokens[agent],"A2A-Version":version})
+            self.assertEqual(r.status_code,200,r.text)
+            return r.json()
+        card=httpx.get(self.base+"/agents/agent_b/.well-known/agent-card.json",trust_env=False,headers={"Authorization":"Bearer "+self.tokens["agent_a"]}).json()
+        self.assertEqual(card["supportedInterfaces"][0]["protocolVersion"],"1.0")
+        self.assertFalse(card["capabilities"]["streaming"])
+        msg={"messageId":"a2a-1","role":"ROLE_USER","parts":[{"text":"Compare hypothetical plans."}]}
+        params={"message":msg,"configuration":{"returnImmediately":True}}
+        self.assertEqual(rpc("agent_a","agent_b","SendMessage",params,"0.3")["error"]["code"],-32009)
+        self.assertEqual(rpc("agent_a","agent_b","SendMessage",{"message":msg})["error"]["code"],-32004)
+        created=rpc("agent_a","agent_b","SendMessage",params)["result"]["task"]
+        tid,ctx=created["id"],created["contextId"]
+        self.assertEqual(created["status"]["state"],"TASK_STATE_SUBMITTED")
+        self.assertEqual(created["history"][0]["messageId"],"a2a-1")
+        self.assertEqual(rpc("agent_a","agent_b","SendMessage",params)["result"]["task"]["id"],tid)
+        self.assertEqual(rpc("unrelated","agent_b","GetTask",{"id":tid})["error"]["code"],-32001)
+        self.assertEqual(rpc("agent_a","unrelated","GetTask",{"id":tid})["error"]["code"],-32001)
+        self.assertEqual(self.rest("agent_b","get_task",task_id=tid).json()["task"]["details"],"Compare hypothetical plans.")
+        self.assertEqual(self.rest("agent_b","update_task",task_id=tid,status="accepted",note="Accepted",request_id="a2a-accept").status_code,200)
+        follow={"messageId":"a2a-2","taskId":tid,"contextId":ctx,"role":"ROLE_USER","parts":[{"text":"Use option B."}]}
+        self.assertEqual(rpc("agent_a","agent_b","SendMessage",{"message":{**follow,"contextId":"wrong"},"configuration":{"returnImmediately":True}})["error"]["code"],-32602)
+        self.assertEqual(rpc("agent_a","agent_b","SendMessage",{"message":follow,"configuration":{"returnImmediately":True,"historyLength":1}})["result"]["task"]["history"][0]["messageId"],"a2a-2")
+        self.assertEqual(self.rest("agent_b","update_task",task_id=tid,status="completed",note="Option B preferred.",request_id="a2a-finish").status_code,200)
+        final=rpc("agent_a","agent_b","GetTask",{"id":tid,"historyLength":0})["result"]
+        self.assertEqual(final["status"]["state"],"TASK_STATE_COMPLETED")
+        self.assertEqual(final["artifacts"][0]["parts"][0]["text"],"Option B preferred.")
+        self.assertNotIn("history",final)
+        listed=rpc("agent_a","agent_b","ListTasks",{"contextId":ctx,"pageSize":1})["result"]
+        self.assertEqual(listed["totalSize"],1)
+        self.assertEqual(listed["tasks"][0]["id"],tid)
+        second=rpc("agent_a","agent_b","SendMessage",{"message":{**msg,"messageId":"a2a-3","contextId":ctx},"configuration":{"returnImmediately":True}})["result"]["task"]
+        self.assertEqual(second["contextId"],ctx)
+        self.assertNotEqual(second["id"],tid)
+        cancelled=rpc("agent_a","agent_b","CancelTask",{"id":second["id"]})["result"]
+        self.assertEqual(cancelled["status"]["state"],"TASK_STATE_CANCELED")
+        self.assertEqual(rpc("agent_a","agent_b","CancelTask",{"id":tid})["error"]["code"],-32002)
+        self.assertEqual(rpc("agent_a","agent_b","SendMessage",{"message":{**follow,"messageId":"a2a-4"},"configuration":{"returnImmediately":True}})["error"]["code"],-32004)
+
+
 if __name__=="__main__": unittest.main(verbosity=2)

@@ -138,6 +138,172 @@ impl Broker {
         tx.commit()?;
         Ok(result)
     }
+    // A2A transport uses the same durable tasks and messages as MCP/REST.
+    pub fn known_peer(&self, requester: &str, target: &str) -> bool {
+        self.agents.contains(requester) && self.agents.contains(target) && requester != target
+    }
+    fn targeted_task(c: &Connection, requester: &str, target: &str, tid: &str) -> Result<Value> {
+        let t = Self::task(c, requester, tid)?;
+        ensure!(
+            t["sender"] == requester && t["recipient"] == target,
+            "Task not found"
+        );
+        Ok(t)
+    }
+    fn context(c: &Connection, tid: &str) -> Result<String> {
+        Ok(c.query_row(
+            "SELECT context_id FROM task_contexts WHERE task_id=?",
+            params![tid],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_else(|| tid.to_owned()))
+    }
+    fn task_history(c: &Connection, t: &Value, history: i64) -> Result<Value> {
+        let tid = t["id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Invalid task"))?;
+        let context = Self::context(c, tid)?;
+        let mut stmt =
+            c.prepare("SELECT * FROM messages WHERE task_id=? ORDER BY seq DESC LIMIT ?")?;
+        let mut rows = stmt
+            .query_map(params![tid, history], row_message)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.reverse();
+        for row in &mut rows {
+            if row["kind"] == "task_requested" {
+                row["body"] = t["details"].clone();
+            }
+            let external: Option<String> = c
+                .query_row(
+                    "SELECT external_id FROM external_message_ids WHERE internal_id=?",
+                    params![row["id"].as_str()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(mid) = external {
+                row["id"] = json!(mid);
+            }
+        }
+        // The terminal result is kept independently of the requested history length.
+        let output=c.query_row("SELECT * FROM messages WHERE task_id=? AND kind='task_completed' ORDER BY seq DESC LIMIT 1",params![tid],row_message).optional()?;
+        Ok(json!({"task":t,"context":context,"messages":rows,"output":output}))
+    }
+    pub fn a2a_get(&self, requester: &str, target: &str, tid: &str, history: i64) -> Result<Value> {
+        ensure!(self.known_peer(requester, target), "Task not found");
+        let mut c = self.db()?;
+        let tx = c.transaction()?;
+        let t = Self::targeted_task(&tx, requester, target, tid)?;
+        Self::task_history(&tx, &t, history)
+    }
+    pub fn a2a_send(&self, requester: &str, target: &str, args: Value) -> Result<Value> {
+        ensure!(self.known_peer(requester, target), "Task not found");
+        let mid = text(&args, "messageId", 116)?;
+        let body = text(&args, "body", 8000)?;
+        let task_id = optional_text(&args, "taskId", 64)?;
+        let context = optional_text(&args, "contextId", 64)?;
+        let request = format!("a2a:{mid}");
+        let result=self.write(requester,&request,"a2a_send",&json!([target,body,task_id,context]),|c|{
+            let (tid,kind)=if let Some(tid)=&task_id{
+                let t=Self::targeted_task(c,requester,target,tid)?;
+                let existing=Self::context(c,tid)?;
+                ensure!(context.as_ref().is_none_or(|v|v==&existing),"Context does not match");
+                ensure!(!matches!(t["status"].as_str(),Some("completed"|"declined"|"canceled")),"Task is terminal");
+                (tid.clone(),"message")
+            }else{
+                let tid=id();let ctx=if let Some(ctx)=&context{
+                    let exists:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM tasks t LEFT JOIN task_contexts tc ON tc.task_id=t.id WHERE t.sender=? AND t.recipient=? AND COALESCE(tc.context_id,t.id)=?)",params![requester,target,ctx],|r|r.get(0))?;
+                    ensure!(exists,"Context not found");ctx.clone()
+                }else{id()};
+                let title=body.chars().take(160).collect::<String>();let ts=now();
+                c.execute("INSERT INTO tasks VALUES(?,?,?,?,?,?,?,?)",params![tid,requester,target,title,body,"pending",ts,ts])?;
+                c.execute("INSERT INTO task_contexts VALUES(?,?)",params![tid,ctx])?;
+                (tid,"task_requested")
+            };
+            let result=Self::message(c,requester,target,&body,kind,Some(&tid))?;
+            c.execute("INSERT INTO external_message_ids VALUES(?,?)",params![result["message_id"].as_str(),mid])?;
+            Ok(json!({"task_id":tid}))
+        })?;
+        self.a2a_get(
+            requester,
+            target,
+            result["task_id"].as_str().unwrap_or(""),
+            100,
+        )
+    }
+    pub fn a2a_cancel(&self, requester: &str, target: &str, tid: &str) -> Result<Value> {
+        ensure!(self.known_peer(requester, target), "Task not found");
+        let mut c = self.db()?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let task = Self::targeted_task(&tx, requester, target, tid)?;
+        if task["status"] != "canceled" {
+            ensure!(
+                !matches!(task["status"].as_str(), Some("completed" | "declined")),
+                "Task is not cancelable"
+            );
+            tx.execute(
+                "UPDATE tasks SET status='canceled',updated=? WHERE id=?",
+                params![now(), tid],
+            )?;
+            Self::message(
+                &tx,
+                requester,
+                target,
+                "Requester canceled task",
+                "task_canceled",
+                Some(tid),
+            )?;
+        }
+        tx.commit()?;
+        self.a2a_get(requester, target, tid, 100)
+    }
+    pub fn a2a_list(&self, requester: &str, target: &str, params: &Value) -> Result<Value> {
+        ensure!(self.known_peer(requester, target), "Task not found");
+        let page = number(params, "pageSize", 50, 1, 100)?;
+        let history = number(params, "historyLength", 0, 0, 100)?;
+        let offset = match params.get("pageToken").and_then(Value::as_str) {
+            None | Some("") => 0,
+            Some(token) => token.parse::<i64>()?,
+        };
+        ensure!((0..=1_000_000).contains(&offset), "Invalid pageToken");
+        let ctx = optional_text(params, "contextId", 64)?;
+        let status = optional_text(params, "status", 64)?;
+        let statuses = match status.as_deref() {
+            None => Vec::<&str>::new(),
+            Some("TASK_STATE_SUBMITTED") => vec!["pending"],
+            Some("TASK_STATE_WORKING") => vec!["accepted", "in_progress"],
+            Some("TASK_STATE_INPUT_REQUIRED") => vec!["needs_input"],
+            Some("TASK_STATE_COMPLETED") => vec!["completed"],
+            Some("TASK_STATE_REJECTED") => vec!["declined"],
+            Some("TASK_STATE_CANCELED") => vec!["canceled"],
+            Some("TASK_STATE_FAILED" | "TASK_STATE_AUTH_REQUIRED") => vec!["not_implemented"],
+            _ => bail!("Invalid status filter"),
+        };
+        let mut c = self.db()?;
+        let tx = c.transaction()?;
+        let first = statuses.first().copied();
+        let second = statuses.get(1).copied().or(first);
+        let total:i64=tx.query_row("SELECT count(*) FROM tasks t LEFT JOIN task_contexts tc ON tc.task_id=t.id WHERE sender=? AND recipient=? AND (? IS NULL OR COALESCE(tc.context_id,t.id)=?) AND (? IS NULL OR status IN (?,?))",params![requester,target,ctx,ctx,first,first,second],|r|r.get(0))?;
+        let mut stmt=tx.prepare("SELECT t.* FROM tasks t LEFT JOIN task_contexts tc ON tc.task_id=t.id WHERE sender=? AND recipient=? AND (? IS NULL OR COALESCE(tc.context_id,t.id)=?) AND (? IS NULL OR status IN (?,?)) ORDER BY t.created DESC,t.id DESC LIMIT ? OFFSET ?")?;
+        let tasks = stmt
+            .query_map(
+                params![
+                    requester, target, ctx, ctx, first, first, second, page, offset
+                ],
+                row_task,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let views = tasks
+            .iter()
+            .map(|t| Self::task_history(&tx, t, history))
+            .collect::<Result<Vec<_>>>()?;
+        let next = if offset + page < total {
+            (offset + page).to_string()
+        } else {
+            String::new()
+        };
+        Ok(json!({"views":views,"totalSize":total,"pageSize":page,"nextPageToken":next}))
+    }
     pub fn call(&self, agent: &str, name: &str, args: Value) -> Result<Value> {
         ensure!(self.agents.contains(agent), "Unknown or unauthorized agent");
         let allowed: &[&str] = match name {

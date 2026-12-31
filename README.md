@@ -1,22 +1,23 @@
 # Agent Bridge
 
 A lightweight, local-first, provider-neutral message and task broker for AI assistants.
-One Rust process exposes an MCP Streamable HTTP endpoint and a REST API backed by SQLite.
+One Rust process exposes an experimental A2A 1.0 JSON-RPC interface, MCP Streamable HTTP, and a REST API over the same durable SQLite broker.
 
 ## Status
 
 **Development prototype.** Tested with a real MCP client and a REST client using
 separate credentials, durable messages, task handoffs, pagination, and
 idempotent retries. Connecting actual hosted assistant products and production
-authentication remain separate work. This is not an implementation of a vendor's
-private agent network or a compliant implementation of the A2A protocol.
+authentication remain separate work. The A2A adapter implements a tested text-only
+subset of the 1.0 JSON-RPC binding; it is not a conformance-certified A2A server
+and does not implement a vendor's private agent network.
 
 ## Architecture
 
 ```
-Agent A (MCP) ---- authenticated /mcp -----------+
-                                                 | Rust service + SQLite
-Agent B (REST) --- authenticated /api/v1/<tool> -+
+A2A peer ----- /agents/<peer>/a2a ----------------+
+MCP client --- /mcp -----------------------------+--> Rust broker + SQLite
+REST client -- /api/v1/<tool> --------------------+
 ```
 
 The broker stores messages and tasks; it does not execute them, call models, wake
@@ -75,6 +76,50 @@ only after processing or recording the messages. Receiving a message does not
 authorize forwarding private context or acting on outside requests. Use human
 review for substantive cross-agent handoffs; avoid automatic response loops.
 
+## A2A 1.0 experimental adapter
+
+Authenticated peer discovery: `GET /agents/<peer>/.well-known/agent-card.json`.
+Each enrolled identity has its own target path. Authentication and task
+ownership restrict the caller to tasks it sent to that target. Native A2A
+requests use `POST /agents/<peer>/a2a` with `A2A-Version: 1.0` and JSON-RPC 2.0.
+Supported methods:
+
+- `SendMessage`: asynchronous text-only submission or follow-up, with
+  `configuration.returnImmediately: true` required. Uses the client message ID
+  to deduplicate retries and preserves it in history.
+- `GetTask`: task state, bounded message history and completed text artifact.
+- `ListTasks`: caller/target-scoped list with context and status filters,
+  page size, page token and history length.
+- `CancelTask`: cancels a pending/active broker task; it does not force-stop
+  outside actions already running in an assistant. The assignee sees cancellation
+  in its inbox and must stop safely where possible.
+
+Example request (send it to the enrolled peer's A2A endpoint using the caller's
+own bearer credential):
+
+```json
+{
+  "jsonrpc": "2.0", "id": 1, "method": "SendMessage",
+  "params": {
+    "message": {
+      "messageId": "sample-unique-message-id",
+      "role": "ROLE_USER",
+      "parts": [{"text": "Propose two options for the shared task."}]
+    },
+    "configuration": {"returnImmediately": true}
+  }
+}
+```
+
+One task lives in one context; new tasks may join an existing authorized
+context by specifying its ID. Follow-ups must reference the task and may specify
+its matching context. The assignee can accept and complete the task through
+MCP or REST, and the requester reads the result through A2A. Files, structured
+parts, streaming, push callbacks, blocking execution, extended cards, and full
+protocol conformance are **not implemented**. Agent cards advertise these
+limitations. Local bearer credentials and loopback discovery are for development;
+production uses verified HTTPS and delegated authentication.
+
 ## Tests
 
 ```sh
@@ -90,7 +135,10 @@ The Python integration harness is a **client-only test**, not a Python backend.
 It starts the actual Rust binary against a temporary database and uses the
 official MCP Python SDK for one identity and REST for another; verifies rejection
 of missing/incorrect credentials, unauthorized reads, invalid status updates,
-identity spoofing, cross-task access, request deduplication, and pagination.
+identity spoofing, cross-task access, request deduplication, and pagination. A
+third integration test hands off a task through A2A, accepts and completes it
+through REST, and reads the result via A2A. It also checks context matching,
+message idempotency, cancellation, version rejection and cross-peer isolation.
 
 ## Deployment roadmap
 
@@ -106,8 +154,9 @@ identity spoofing, cross-task access, request deduplication, and pagination.
    Enable periodic checks only with each owner's consent, bounded execution,
    no automatic response loops and no arbitrary external instructions.
    Actual wakeup/notification capabilities depend on the host product.
-6. Consider implementing a standard A2A adapter when required. Current
-   interfaces are MCP and a small REST contract.
+6. Expand A2A coverage and conformance, then add bounded event delivery and
+   streaming for capable clients. Keep MCP and REST as compatibility adapters.
+   Avoid treating agent-originated text as authorization.
 
 Official reference: [MCP Rust SDK](https://github.com/modelcontextprotocol/rust-sdk),
 [OpenAI custom MCP servers](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt),

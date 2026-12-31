@@ -1,3 +1,4 @@
+mod a2a;
 mod broker;
 use anyhow::{Result, ensure};
 use axum::{
@@ -6,7 +7,7 @@ use axum::{
     http::{StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use broker::Broker;
 use rmcp::{
@@ -205,9 +206,10 @@ async fn main() -> Result<()> {
         "Configure unique random bearer tokens of at least 32 characters"
     );
     ensure!(
-        tokens
-            .keys()
-            .all(|s| !s.trim().is_empty() && s.len() <= 128),
+        tokens.keys().all(|s| !s.is_empty()
+            && s.len() <= 128
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))),
         "Invalid agent name"
     );
     let broker = Broker::new(
@@ -230,6 +232,11 @@ async fn main() -> Result<()> {
     let app = Router::new()
         .route_service("/mcp", service)
         .route("/api/v1/{tool}", post(rest))
+        .route(
+            "/agents/{target}/.well-known/agent-card.json",
+            get(a2a::discover),
+        )
+        .route("/agents/{target}/a2a", post(a2a::rpc))
         .with_state(broker)
         .layer(DefaultBodyLimit::max(65536))
         .layer(middleware::from_fn_with_state(Arc::new(tokens), auth));
