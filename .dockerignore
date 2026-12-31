@@ -1,0 +1,8 @@
+# Allow-list build inputs: no local DBs, credentials, .env, build cache or Git data.
+**
+!Dockerfile
+!Cargo.toml
+!Cargo.lock
+!openapi.json
+!src/
+!src/**

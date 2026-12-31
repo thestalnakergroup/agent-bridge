@@ -1,0 +1,20 @@
+{
+	admin off
+}
+
+{$BRIDGE_PUBLIC_HOST} {
+	# Health endpoint is only intended for Docker's local health check.
+	@health path /healthz
+	respond @health 404
+
+	header {
+		-Server
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+	}
+	# Preserve incoming Host. Agent Bridge validates it against its own allowlist
+	# and advertises the explicitly configured HTTPS URL, not forwarded headers.
+	# We deliberately do not enable request/access logging.
+	reverse_proxy bridge:8765
+}

@@ -1,11 +1,12 @@
 mod a2a;
 mod broker;
-use anyhow::{Result, ensure};
+mod security;
+use anyhow::Result;
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Extension, Path, Request, State},
-    http::{StatusCode, header, request::Parts},
-    middleware::{self, Next},
+    extract::{DefaultBodyLimit, Extension, Path, State},
+    http::{StatusCode, request::Parts},
+    middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -21,18 +22,10 @@ use rmcp::{
         StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
     },
 };
+use security::{Principal, Security, audit, authorize, tool_action};
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    env,
-    path::PathBuf,
-    sync::Arc,
-};
-use subtle::ConstantTimeEq;
+use std::{env, path::PathBuf, sync::Arc};
 
-#[derive(Clone)]
-struct Principal(String);
-type Tokens = Arc<BTreeMap<String, String>>;
 #[derive(Clone)]
 struct AgentServer {
     broker: Broker,
@@ -119,61 +112,22 @@ impl ServerHandler for AgentServer {
         let broker = self.broker.clone();
         let name = request.name.into_owned();
         let args = Value::Object(request.arguments.unwrap_or_default());
+        let agent = principal.0.clone();
+        let action = tool_action(&name);
         let result = tokio::task::spawn_blocking(move || broker.call(&principal.0, &name, args))
             .await
             .map_err(|_| ErrorData::internal_error("Worker failed", None))?;
+        audit(
+            Some(&agent),
+            "mcp",
+            action,
+            if result.is_ok() { "ok" } else { "error" },
+        );
         let result = match result {
             Ok(v) => CallToolResult::structured(v),
             Err(e) => CallToolResult::error(vec![ContentBlock::text(public_error(&e))]),
         };
         Ok(CallToolResponse::Complete(result))
-    }
-}
-async fn auth(State(tokens): State<Tokens>, mut req: Request, next: Next) -> Response {
-    // Reject cross-site browser calls and unexpected hosts in this loopback-only prototype.
-    if req.headers().contains_key(header::ORIGIN) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error":"Origin not allowed"})),
-        )
-            .into_response();
-    }
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|x| x.to_str().ok())
-        .unwrap_or("");
-    if !(host == "localhost"
-        || host == "127.0.0.1"
-        || host.starts_with("127.0.0.1:")
-        || host.starts_with("localhost:"))
-    {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error":"Host not allowed"})),
-        )
-            .into_response();
-    }
-    let provided = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or("");
-    let agent = tokens
-        .iter()
-        .find(|(_, v)| bool::from(v.as_bytes().ct_eq(provided.as_bytes())))
-        .map(|(k, _)| k.clone());
-    if let Some(a) = agent {
-        req.extensions_mut().insert(Principal(a));
-        next.run(req).await
-    } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Bearer")],
-            Json(json!({"error":"Unauthorized"})),
-        )
-            .into_response()
     }
 }
 async fn rest(
@@ -182,7 +136,20 @@ async fn rest(
     Path(name): Path<String>,
     Json(args): Json<Value>,
 ) -> Response {
-    match tokio::task::spawn_blocking(move || broker.call(&principal.0, &name, args)).await {
+    let action = tool_action(&name);
+    let agent = principal.0.clone();
+    let result = tokio::task::spawn_blocking(move || broker.call(&principal.0, &name, args)).await;
+    audit(
+        Some(&agent),
+        "rest",
+        action,
+        if matches!(&result, Ok(Ok(_))) {
+            "ok"
+        } else {
+            "error"
+        },
+    );
+    match result {
         Ok(Ok(v)) => Json(v).into_response(),
         Ok(Err(e)) => (
             StatusCode::BAD_REQUEST,
@@ -198,23 +165,10 @@ async fn rest(
 }
 #[tokio::main]
 async fn main() -> Result<()> {
-    let tokens: BTreeMap<String, String> = serde_json::from_str(&env::var("BRIDGE_TOKENS")?)?;
-    ensure!(
-        tokens.len() >= 2
-            && tokens.values().all(|s| s.len() >= 32 && s.is_ascii())
-            && tokens.values().collect::<BTreeSet<_>>().len() == tokens.len(),
-        "Configure unique random bearer tokens of at least 32 characters"
-    );
-    ensure!(
-        tokens.keys().all(|s| !s.is_empty()
-            && s.len() <= 128
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))),
-        "Invalid agent name"
-    );
+    let security = Security::load()?;
     let broker = Broker::new(
         PathBuf::from(env::var("BRIDGE_DB").unwrap_or_else(|_| "bridge.sqlite3".into())),
-        tokens.keys().cloned().collect(),
+        security.agents(),
     )?;
     let server = AgentServer {
         broker: broker.clone(),
@@ -222,6 +176,7 @@ async fn main() -> Result<()> {
     };
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
+        .with_allowed_hosts(security.hosts())
         .with_json_response(true)
         .with_max_request_body_bytes(65536);
     let service = StreamableHttpService::new(
@@ -231,6 +186,7 @@ async fn main() -> Result<()> {
     );
     let app = Router::new()
         .route_service("/mcp", service)
+        .route("/healthz", get(|| async { StatusCode::OK }))
         .route("/api/v1/{tool}", post(rest))
         .route(
             "/agents/{target}/.well-known/agent-card.json",
@@ -239,16 +195,26 @@ async fn main() -> Result<()> {
         .route("/agents/{target}/a2a", post(a2a::rpc))
         .with_state(broker)
         .layer(DefaultBodyLimit::max(65536))
-        .layer(middleware::from_fn_with_state(Arc::new(tokens), auth));
-    let port = env::var("PORT")
-        .unwrap_or_else(|_| "8765".into())
-        .parse::<u16>()?;
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    eprintln!("Agent Bridge listening on loopback port {port}");
+        .layer(middleware::from_fn_with_state(security.clone(), authorize));
+    let listener = tokio::net::TcpListener::bind(security.addr).await?;
+    eprintln!("Agent Bridge listening on {}", security.addr);
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(shutdown())
         .await?;
     Ok(())
+}
+
+async fn shutdown() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {},
+                _ = terminate.recv() => {},
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }

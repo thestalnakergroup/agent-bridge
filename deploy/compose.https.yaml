@@ -1,0 +1,44 @@
+# Opt-in, rootful Linux Docker, with a hostname and explicitly approved network access.
+# Invoke: docker compose -f compose.yaml -f deploy/compose.https.yaml ...
+services:
+  bridge:
+    ports: !reset []
+    environment:
+      BRIDGE_PUBLIC_URL: "https://${BRIDGE_PUBLIC_HOST:?Set the HTTPS DNS hostname}"
+      BRIDGE_ALLOWED_HOSTS: "${BRIDGE_PUBLIC_HOST:?Set the HTTPS DNS hostname},127.0.0.1:8765"
+      BRIDGE_ALLOW_INSECURE_LOCAL_HTTP: "false"
+  proxy:
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    depends_on:
+      bridge:
+        condition: service_healthy
+    restart: unless-stopped
+    user: "10002:10002"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    # Enable unprivileged low ports only in the proxy's private network namespace.
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
+    pids_limit: 128
+    mem_limit: 256m
+    environment:
+      BRIDGE_PUBLIC_HOST: "${BRIDGE_PUBLIC_HOST:?Set the HTTPS DNS hostname}"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - proxy_data:/data
+      - proxy_config:/config
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=32m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+volumes:
+  proxy_data:
+  proxy_config:

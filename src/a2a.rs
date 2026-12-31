@@ -1,5 +1,9 @@
 //! A2A 1.0 JSON-RPC text task transport; intentionally no push/streaming claims.
-use crate::{Principal, broker::Broker};
+use crate::{
+    Principal,
+    broker::Broker,
+    security::{PublicOrigin, audit},
+};
 use anyhow::{Result, bail, ensure};
 use axum::{
     Json,
@@ -9,10 +13,10 @@ use axum::{
 };
 use serde_json::{Value, json};
 
-fn card(name: &str, host: &str) -> Value {
+fn card(name: &str, origin: &str) -> Value {
     json!({
         "name":name,"description":"An enrolled agent mailbox for explicitly authorized text task handoffs",
-        "supportedInterfaces":[{"url":format!("http://{host}/agents/{name}/a2a"),"protocolBinding":"JSONRPC","protocolVersion":"1.0"}],
+        "supportedInterfaces":[{"url":format!("{origin}/agents/{name}/a2a"),"protocolBinding":"JSONRPC","protocolVersion":"1.0"}],
         "version":env!("CARGO_PKG_VERSION"),"capabilities":{"streaming":false,"pushNotifications":false,"extendedAgentCard":false},
         "securitySchemes":{"bearer":{"httpAuthSecurityScheme":{"scheme":"Bearer"}}},
         "securityRequirements":[{"schemes":{"bearer":{"list":[]}}}],
@@ -24,19 +28,13 @@ pub async fn discover(
     State(broker): State<Broker>,
     Extension(p): Extension<Principal>,
     Path(target): Path<String>,
-    headers: HeaderMap,
+    Extension(origin): Extension<PublicOrigin>,
 ) -> Response {
     if !broker.known_peer(&p.0, &target) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    Json(card(
-        &target,
-        headers
-            .get("host")
-            .and_then(|x| x.to_str().ok())
-            .unwrap_or("127.0.0.1:8765"),
-    ))
-    .into_response()
+    audit(Some(&p.0), "a2a", "discover", "ok");
+    Json(card(&target, &origin.0)).into_response()
 }
 fn view(v: &Value) -> Value {
     let t = &v["task"];
@@ -216,9 +214,27 @@ pub async fn rpc(
         return Json(err(id, -32009, "Only A2A-Version 1.0 is supported"));
     }
     let method = req["method"].as_str().unwrap_or("").to_owned();
+    let action = match method.as_str() {
+        "SendMessage" => "SendMessage",
+        "GetTask" => "GetTask",
+        "ListTasks" => "ListTasks",
+        "CancelTask" => "CancelTask",
+        _ => "unknown",
+    };
+    let agent = p.0.clone();
     let params = req.get("params").cloned().unwrap_or(json!({}));
     let result =
         tokio::task::spawn_blocking(move || call(&broker, &p.0, &target, &method, params)).await;
+    audit(
+        Some(&agent),
+        "a2a",
+        action,
+        if matches!(&result, Ok(Ok(_))) {
+            "ok"
+        } else {
+            "error"
+        },
+    );
     Json(match result {
         Ok(Ok(result)) => json!({"jsonrpc":"2.0","id":id,"result":result}),
         Ok(Err(e)) => {

@@ -1,6 +1,7 @@
 name: CI
 on:
   push:
+    branches: [main]
   pull_request:
 permissions:
   contents: read
@@ -19,3 +20,67 @@ jobs:
           python-version: '3.12'
       - run: pip install -r requirements-test.txt
       - run: python -m unittest discover -s tests -v
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate disposable synthetic credentials
+        run: |
+          python3 deploy/generate_tokens.py --output deploy/tokens.json agent_a agent_b
+          sudo chgrp 10001 deploy/tokens.json
+          chmod 0440 deploy/tokens.json
+      - name: Validate Compose and HTTPS override
+        run: |
+          docker compose config --quiet
+          BRIDGE_PUBLIC_HOST=bridge.example.invalid docker compose -f compose.yaml -f deploy/compose.https.yaml config --format json | python3 -c 'import json, sys; c=json.load(sys.stdin); assert not c["services"]["bridge"].get("ports"), "HTTPS override exposes backend"; assert c["services"]["proxy"]["ports"]'
+          BRIDGE_PUBLIC_HOST=bridge.example.invalid docker compose -f compose.yaml -f deploy/compose.https.yaml run --rm --no-deps proxy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+      - name: Start local pilot with synthetic file credentials
+        run: |
+          docker compose up --build -d --wait --wait-timeout 180
+          test "$(docker compose exec -T bridge id -u)" = 10001
+          curl --fail --silent http://127.0.0.1:8765/healthz
+      - name: Authenticated handoff and persistence
+        run: |
+          python3 - <<'PY'
+          import json, urllib.request
+          from urllib.error import HTTPError
+          from pathlib import Path
+          tokens = json.loads(Path("deploy/tokens.json").read_text())
+          def call(agent, action, body):
+              headers = {"Content-Type": "application/json"}
+              if agent:
+                  headers["Authorization"] = "Bearer " + tokens[agent]
+              req = urllib.request.Request("http://127.0.0.1:8765/api/v1/" + action, json.dumps(body).encode(), headers)
+              with urllib.request.urlopen(req, timeout=5) as response:
+                  return json.load(response)
+          try:
+              call(None, "whoami", {})
+          except HTTPError as exc:
+              assert exc.code == 401
+          else:
+              raise AssertionError("unauthenticated call accepted")
+          assert call("agent_a", "whoami", {})["agent"] == "agent_a"
+          task = call("agent_a", "create_task", {"recipient":"agent_b","title":"CI smoke","details":"Synthetic task","request_id":"container-ci"})
+          assert call("agent_b", "get_task", {"task_id":task["task_id"]})["task"]["title"] == "CI smoke"
+          PY
+          docker compose restart bridge
+          docker compose up -d --wait --wait-timeout 90
+          python3 - <<'PY'
+          import json, urllib.request
+          from pathlib import Path
+          token = json.loads(Path("deploy/tokens.json").read_text())["agent_b"]
+          req = urllib.request.Request("http://127.0.0.1:8765/api/v1/list_tasks", b"{}", {
+              "Content-Type":"application/json","Authorization":"Bearer "+token
+          })
+          with urllib.request.urlopen(req,timeout=5) as r:
+              assert any(t["title"] == "CI smoke" for t in json.load(r)["tasks"])
+          PY
+      - name: Inspect failure
+        if: failure()
+        run: docker compose logs --no-color
+      - name: Remove disposable container and synthetic credentials
+        if: always()
+        run: |
+          BRIDGE_PUBLIC_HOST=bridge.example.invalid docker compose -f compose.yaml -f deploy/compose.https.yaml down --volumes --remove-orphans
+          rm -f deploy/tokens.json

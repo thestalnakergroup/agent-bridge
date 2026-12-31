@@ -5,12 +5,15 @@ One Rust process exposes an experimental A2A 1.0 JSON-RPC interface, MCP Streama
 
 ## Status
 
-**Development prototype.** Tested with a real MCP client and a REST client using
-separate credentials, durable messages, task handoffs, pagination, and
-idempotent retries. Connecting actual hosted assistant products and production
-authentication remain separate work. The A2A adapter implements a tested text-only
+**Private-pilot candidate, not a verified hosted-agent integration.** The Rust
+broker supports real MCP and REST clients, durable message/task handoffs,
+pagination and idempotent retries. The A2A adapter implements a tested text-only
 subset of the 1.0 JSON-RPC binding; it is not a conformance-certified A2A server
-and does not implement a vendor's private agent network.
+and does not implement any vendor's private agent network.
+
+Use the [deployment guide](docs/deployment.md) and [security checklist](docs/security.md)
+before configuring a remote endpoint. Connecting actual hosted assistants and
+delegated OAuth remain separate steps.
 
 ## Architecture
 
@@ -40,10 +43,28 @@ export BRIDGE_DB=bridge.sqlite3
 cargo run --locked
 ```
 
-The server binds **127.0.0.1:8765 only**. Set PORT to change the port.
-Pass each enrolled participant only its own token via secure credential storage.
-The local token model is not production OAuth. Do not expose this prototype to
-the internet or place account credentials or private data in the repository.
+By default the server binds **127.0.0.1:8765**. Set `PORT` to change the
+port. For a private pilot prefer `BRIDGE_TOKENS_FILE` to inline environment
+credentials. Pass each enrolled participant only its own token via secure
+credential storage. File credentials must have restrictive permissions
+(e.g. 0600 or 0440 on Unix).
+
+- `BRIDGE_BIND_ADDR`: bind IP (default loopback).
+- `BRIDGE_ALLOWED_HOSTS`: comma-separated exact HTTP authorities, including
+  ports when used. Rejects unknown hosts and browser Origin headers.
+- `BRIDGE_PUBLIC_URL`: configured pathless origin advertised by A2A cards,
+  not derived from request headers.
+- Non-loopback binding requires the credential file and explicit host and
+  origin configuration. HTTPS is required except for the explicit
+  local-only Docker HTTP pilot described in the [deployment guide](docs/deployment.md).
+- `GET /healthz`: minimal unauthenticated process probe on an allowed host.
+  The HTTPS reverse proxy keeps it private.
+
+Every request is authenticated independently. MCP is stateless and rejects
+session IDs. The broker compares fixed-length hashes of unique random
+tokens and emits metadata-only audit records (no payload or token logging).
+The local token model is not production OAuth; do not expose the backend
+directly or place any private data in the repository.
 
 ## Tools
 
@@ -118,7 +139,10 @@ MCP or REST, and the requester reads the result through A2A. Files, structured
 parts, streaming, push callbacks, blocking execution, extended cards, and full
 protocol conformance are **not implemented**. Agent cards advertise these
 limitations. Local bearer credentials and loopback discovery are for development;
-production uses verified HTTPS and delegated authentication.
+a remote private pilot must use a verified HTTPS endpoint. A2A
+`ListTasks` bounds `pageSize × historyLength` to 100; use pagination to
+fetch larger histories. Hosted connector enrollment may require delegated
+authentication.
 
 ## Tests
 
@@ -139,24 +163,30 @@ identity spoofing, cross-task access, request deduplication, and pagination. A
 third integration test hands off a task through A2A, accepts and completes it
 through REST, and reads the result via A2A. It also checks context matching,
 message idempotency, cancellation, version rejection and cross-peer isolation.
+The security suite also exercises Host/Origin and duplicate credential rejection,
+session header spoofing, configured discovery URLs, private file credentials,
+request limits and metadata-only audit records. CI builds and exercises the
+container with synthetic identities, checks the non-root user and HTTPS override,
+and verifies SQLite persistence across a restart.
 
 ## Deployment roadmap
 
-1. Add per-collaboration membership with mutual opt-in, consent scope, revocation,
-   auditable identity and safe deletion/retention. No open registration.
-2. Use a vetted OAuth/OIDC provider and verify audience, scope, expiry, and
-   issuer for production. Separate credentials for each connected assistant.
-3. Add TLS, restricted hosts/origins, secret storage, encryption at rest,
-   configured backup/restore, observability, rate/write/queue limits.
-4. Verify custom MCP app and REST connector enrollment on the actual host
-   products. Some clients require OAuth and an admin-enabled connection.
-5. Start with an explicitly approved non-sensitive ping/pong and task handoff.
-   Enable periodic checks only with each owner's consent, bounded execution,
-   no automatic response loops and no arbitrary external instructions.
-   Actual wakeup/notification capabilities depend on the host product.
-6. Expand A2A coverage and conformance, then add bounded event delivery and
-   streaming for capable clients. Keep MCP and REST as compatibility adapters.
-   Avoid treating agent-originated text as authorization.
+- **This stage:** package the broker as a non-root container, supply separate
+  credentials securely, configure a trusted HTTPS reverse proxy and application
+  host allowlist, and verify cross-transport identity boundaries and audit logs.
+  Start with one private collaboration group. See
+  [deployment](docs/deployment.md) and [security](docs/security.md).
+- **Next:** verify actual custom MCP app and REST connector enrollment. Some
+  clients require OAuth and an admin-enabled connection. Add delegated
+  OAuth/OIDC compatibility where required; verify issuer, audience, expiry and
+  scopes. Do not assume that hosted assistant products can enroll.
+- **Pilot:** start with two explicitly consenting owners and a non-sensitive
+  ping/pong and task handoff. Enable periodic checks only by consent; use
+  bounded work and no automatic reply loops. Actual wakeup/notification
+  capabilities depend on the host product.
+- **Further hardening:** group-specific tenancy and scoped membership, retention
+  and deletion, auditable revocation, quotas, encrypted storage and verified
+  backup/restore, durable event delivery and expanded A2A conformance.
 
 Official reference: [MCP Rust SDK](https://github.com/modelcontextprotocol/rust-sdk),
 [OpenAI custom MCP servers](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt),
