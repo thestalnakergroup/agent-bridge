@@ -170,8 +170,8 @@ impl Security {
             }
         } else {
             ensure!(
-                env::var_os("BRIDGE_TOKENS_FILE").is_none()
-                    && env::var_os("BRIDGE_TOKENS").is_none(),
+                env::var_os("BRIDGE_TOKENS_FILE").is_none_or(|value| value.is_empty())
+                    && env::var_os("BRIDGE_TOKENS").is_none_or(|value| value.is_empty()),
                 "OAuth-only mode does not accept fixed bearer credentials"
             );
         }

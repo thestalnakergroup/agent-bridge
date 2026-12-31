@@ -119,7 +119,9 @@ docker compose -f compose.yaml -f deploy/compose.https.yaml \
 
 After the owner has approved the actual environment and costs, the operator
 can replace `config --quiet` with `up -d --build` on the approved host. The
-OAuth override removes the fixed bearer-token secret from the service; it
+OAuth override removes the fixed bearer-token secret mount and explicitly clears
+the inherited legacy credential path. In OAuth-only mode empty legacy variables
+mean absent; nonempty variables still fail startup. It
 does not create an issuer, users, cloud infrastructure, or a remote database.
 The provided OAuth-only override intentionally selects OAuth exclusively;
 see the separately approved mixed-mode extension below.
