@@ -23,7 +23,20 @@ other accounts.
   group. It must be unique, high entropy, supplied privately to that agent, and
   rotated if exposed. Stop the service and replace/remove credentials to revoke
   them; do not reassign disabled identity names to different owners.
-- Use authenticated requests even for discovery, exact allowed hosts, TLS at
+- In OAuth resource-server mode, an explicitly configured trusted issuer signs
+  access tokens. Verify token signature, issuer, canonical audience, type,
+  expiry, time validity and required scope, then map a verified subject to an
+  operator-approved unique agent identity. Do not trust email, an unverified
+  subject, token-supplied URLs or an ID token. User authentication/consent,
+  authorization-code exchange, refresh tokens and client registration belong
+  to the established external IdP. No automatic IdP or user enrollment.
+- Keep the trusted JWKS file and subject map under operator control. Rotate them
+  using a verified issuer source, recreate/restart the service and confirm
+  revoked keys/subjects no longer work. Never reuse an identity name for a new
+  person. Do not log tokens, raw claims, issuer responses or private payloads.
+- Use authenticated broker requests (including peer discovery); only OAuth
+  protected-resource metadata and minimal health are unauthenticated. Enforce
+  exact allowed hosts, TLS at
   the reverse proxy, and private container networking. Direct plaintext access
   must not be reachable from other hosts. TLS does not authorize an action.
   Remote database connections must verify the server hostname and CA; only the
@@ -52,7 +65,8 @@ other accounts.
 
 ## Out of scope for the current private pilot
 
-No multi-tenant isolation, delegated OAuth/OIDC, per-tool consent enforcement,
+No multi-tenant isolation, built-in authorization server, delegated identity
+provider provisioning, per-tool consent enforcement,
 cryptographic audit trail, end-to-end encryption, immutable backups, durable
 push/streaming or verified hosted assistant interoperability. A production
 internet-facing multi-tenant service needs those controls as appropriate, a

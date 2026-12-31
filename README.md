@@ -12,8 +12,9 @@ subset of the 1.0 JSON-RPC binding; it is not a conformance-certified A2A server
 and does not implement any vendor's private agent network.
 
 Use the [deployment guide](docs/deployment.md) and [security checklist](docs/security.md)
-before configuring a remote endpoint. Connecting actual hosted assistants and
-delegated OAuth remain separate steps.
+before configuring a remote endpoint. The OAuth resource-server mode is ready
+for a configured external authorization server; actual hosted-agent enrollment
+remains unverified. See [connector enrollment](docs/connector-enrollment.md).
 
 ## Architecture
 
@@ -89,8 +90,38 @@ prototype database; no deployed database was migrated.
 Every request is authenticated independently. MCP is stateless and rejects
 session IDs. The broker compares fixed-length hashes of unique random
 tokens and emits metadata-only audit records (no payload or token logging).
-The local token model is not production OAuth; do not expose the backend
-directly or place any private data in the repository.
+The local token model is for developer and explicitly provisioned private clients;
+do not expose the backend directly or place any private data in the repository.
+
+## OAuth connector authentication
+
+Agent Bridge is an OAuth resource server, not an authorization server. The
+default `BRIDGE_AUTH_MODE=bearer` keeps the existing local developer flow.
+For a hosted private pilot, set `BRIDGE_AUTH_MODE=oauth` and configure:
+
+- `BRIDGE_PUBLIC_URL`: verified HTTPS origin; the protected resource/audience
+  is exactly that origin followed by `/mcp`.
+- `BRIDGE_OAUTH_ISSUER`: exact HTTPS issuer URL of an established, approved IdP.
+- `BRIDGE_OAUTH_JWKS_FILE`: operator-provisioned trusted public JWKS; rotate
+  validated keys and restart when the IdP changes signing keys.
+- `BRIDGE_OAUTH_SUBJECTS_FILE`: private JSON mapping of verified issuer subject
+  IDs to unique enrolled agent names. Enrollment is explicit, never inferred
+  from email addresses or token-supplied agent names.
+
+OAuth tokens must have RS256 signatures, the RFC 9068 access-token type, the
+configured issuer and exact resource audience, valid time claims (one-hour
+maximum lifetime) and `bridge:access` scope. This is a restricted JWT profile,
+not a general OAuth conformance claim. Verification is offline; revoke access
+by removing the enrollment and restarting, as well as revoking issuer grants. OAuth-only mode does not accept legacy fixed bearer credentials. An explicit
+`BRIDGE_AUTH_MODE=mixed` permits separately provisioned fixed bearer identities
+only when disjoint from OAuth-mapped identities; use only for trusted private
+connector compatibility. There is no silent bearer fallback. Protected-resource metadata and the
+`WWW-Authenticate` challenge support MCP discovery. Only the metadata and
+minimal health probe are public; all broker operations remain authenticated.
+See the [enrollment guide](docs/connector-enrollment.md) for compatible IdP
+configuration and the actual owner-consented connection test. The requested
+scope permits broker operations within the enrolled group; it is not permission
+to act on outside services or share private conversation history.
 
 ## Tools
 
@@ -217,10 +248,11 @@ and verifies PostgreSQL persistence across a restart.
   transactional schema setup and verified remote database TLS. Start with one private
   collaboration group. See
   [deployment](docs/deployment.md) and [security](docs/security.md).
-- **Next:** verify actual custom MCP app and REST connector enrollment. Some
-  clients require OAuth and an admin-enabled connection. Add delegated
-  OAuth/OIDC compatibility where required; verify issuer, audience, expiry and
-  scopes. Do not assume that hosted assistant products can enroll.
+- **Next:** configure an established external issuer, then verify custom MCP and
+  REST connector enrollment in the actual host products with owners' consent.
+  JWT resource-server support and discovery are implemented; authorization-code
+  issuance, PKCE, refresh tokens and registration belong to the external IdP.
+  Do not assume that hosted assistant products can enroll.
 - **Pilot:** start with two explicitly consenting owners and a non-sensitive
   ping/pong and task handoff. Enable periodic checks only by consent; use
   bounded work and no automatic reply loops. Actual wakeup/notification

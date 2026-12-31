@@ -49,7 +49,9 @@ class Server:
         self.secret_file.write_text(json.dumps(self.tokens))
         self.secret_file.chmod(credential_mode)
         self.env = {
-            key: value for key, value in os.environ.items() if key not in CONFIG_KEYS
+            key: value for key, value in os.environ.items()
+            if key not in CONFIG_KEYS and not key.startswith("BRIDGE_OAUTH_")
+            and key != "BRIDGE_AUTH_MODE"
         }
         database_url = self.database.url
         if database_tls:
