@@ -1,0 +1,20 @@
+# Opt-in OAuth-only private pilot, used AFTER compose.https.yaml, and after
+# compose.aurora.yaml if deploying with an approved remote database.
+# The issuer is external. This template does not create an authorization server.
+services:
+  bridge:
+    environment:
+      BRIDGE_AUTH_MODE: oauth
+      BRIDGE_TOKENS_FILE: !reset null
+      BRIDGE_OAUTH_ISSUER: ${BRIDGE_OAUTH_ISSUER:?Set the approved HTTPS issuer URL}
+      BRIDGE_OAUTH_JWKS_FILE: /run/secrets/oauth_jwks
+      BRIDGE_OAUTH_SUBJECTS_FILE: /run/secrets/oauth_subjects
+    secrets: !override
+      - database_url
+      - oauth_jwks
+      - oauth_subjects
+secrets:
+  oauth_jwks:
+    file: ${BRIDGE_OAUTH_JWKS_FILE:?Set path to trusted issuer JWKS}
+  oauth_subjects:
+    file: ${BRIDGE_OAUTH_SUBJECTS_FILE:?Set path to approved subject-to-agent map}

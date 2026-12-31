@@ -2,3 +2,4 @@ mcp==1.29.0
 httpx>=0.28,<1
 
 psycopg[binary]>=3.2,<4
+cryptography>=45,<51

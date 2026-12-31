@@ -1,0 +1,13 @@
+# Explicit compatibility mode for a private, consented integration unable to
+# use OAuth. Apply after the OAuth-only override. Enrolled OAuth subjects and
+# fixed bearer identities must be disjoint.
+services:
+  bridge:
+    environment:
+      BRIDGE_AUTH_MODE: mixed
+      BRIDGE_TOKENS_FILE: /run/secrets/bridge_tokens
+    secrets: !override
+      - database_url
+      - oauth_jwks
+      - oauth_subjects
+      - bridge_tokens

@@ -1,3 +1,4 @@
+use crate::oauth::{OAuth, OAuthResult, UniqueStringMap, read_config_file};
 use anyhow::{Result, bail, ensure};
 use axum::{
     Json,
@@ -11,8 +12,6 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
-    fs::{self, File},
-    io::Read,
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -28,6 +27,7 @@ pub struct PublicOrigin(pub String);
 #[derive(Clone)]
 pub struct Security {
     tokens: Arc<BTreeMap<String, [u8; 32]>>,
+    oauth: Option<Arc<OAuth>>,
     hosts: Arc<BTreeSet<String>>,
     pub public_origin: PublicOrigin,
     pub addr: SocketAddr,
@@ -47,13 +47,13 @@ fn valid_token(s: &str) -> bool {
             b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'+' | b'/' | b'=')
         })
 }
-fn valid_agent(s: &str) -> bool {
+pub(crate) fn valid_agent(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
-fn authority(s: &str) -> Option<String> {
+pub(crate) fn authority(s: &str) -> Option<String> {
     if s.is_empty() || s.contains('@') {
         return None;
     }
@@ -134,63 +134,81 @@ impl Security {
             Ok("false") | Err(env::VarError::NotPresent) => false,
             _ => bail!("BRIDGE_ALLOW_INSECURE_LOCAL_HTTP must be true or false"),
         };
-        ensure!(
-            file.is_some() != inline.is_some(),
-            "Configure exactly one of BRIDGE_TOKENS_FILE or BRIDGE_TOKENS"
-        );
-        if !bind.is_loopback() {
+        let mode = match env::var("BRIDGE_AUTH_MODE").as_deref() {
+            Ok("bearer") | Err(env::VarError::NotPresent) => "bearer",
+            Ok("oauth") => "oauth",
+            Ok("mixed") => "mixed",
+            _ => bail!("BRIDGE_AUTH_MODE must be bearer, oauth, or mixed"),
+        };
+        let oauth_enabled = mode != "bearer";
+        let bearer_enabled = mode != "oauth";
+        if !oauth_enabled {
             ensure!(
-                file.is_some() && explicit_hosts.is_some() && public_url.is_some(),
-                "Non-loopback bind requires BRIDGE_TOKENS_FILE, BRIDGE_ALLOWED_HOSTS and BRIDGE_PUBLIC_URL"
+                [
+                    "BRIDGE_OAUTH_ISSUER",
+                    "BRIDGE_OAUTH_JWKS_FILE",
+                    "BRIDGE_OAUTH_SUBJECTS_FILE"
+                ]
+                .iter()
+                .all(|name| env::var_os(name).is_none()),
+                "Set BRIDGE_AUTH_MODE=oauth or mixed to enable OAuth configuration"
             );
         }
-        let bytes = if let Some(path) = file {
-            let metadata = fs::metadata(&path)
-                .map_err(|_| anyhow::anyhow!("Cannot inspect BRIDGE_TOKENS_FILE"))?;
+        if oauth_enabled {
             ensure!(
-                metadata.is_file(),
-                "BRIDGE_TOKENS_FILE must be a regular file"
+                explicit_hosts.is_some() && public_url.is_some() && !insecure_http,
+                "OAuth requires explicit allowed hosts and a public HTTPS URL"
             );
-            let f =
-                File::open(path).map_err(|_| anyhow::anyhow!("Cannot open BRIDGE_TOKENS_FILE"))?;
-            let metadata = f.metadata()?;
+        }
+        if bearer_enabled {
             ensure!(
-                metadata.is_file(),
-                "BRIDGE_TOKENS_FILE must be a regular file"
+                file.is_some() != inline.is_some(),
+                "Configure exactly one of BRIDGE_TOKENS_FILE or BRIDGE_TOKENS"
             );
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                ensure!(
-                    metadata.permissions().mode() & 0o137 == 0,
-                    "BRIDGE_TOKENS_FILE permissions must disallow execute, group write and all other access (e.g. 0600 or 0440)"
-                );
+            if mode == "mixed" {
+                ensure!(file.is_some(), "Mixed mode requires BRIDGE_TOKENS_FILE");
             }
-            let mut buf = Vec::new();
-            f.take(MAX_TOKEN_FILE + 1).read_to_end(&mut buf)?;
-            ensure!(
-                buf.len() as u64 <= MAX_TOKEN_FILE,
-                "BRIDGE_TOKENS_FILE too large"
-            );
-            buf
         } else {
-            let value = inline.unwrap();
             ensure!(
-                value.len() as u64 <= MAX_TOKEN_FILE,
-                "BRIDGE_TOKENS too large"
+                env::var_os("BRIDGE_TOKENS_FILE").is_none()
+                    && env::var_os("BRIDGE_TOKENS").is_none(),
+                "OAuth-only mode does not accept fixed bearer credentials"
             );
-            value.into_bytes()
+        }
+        if !bind.is_loopback() {
+            ensure!(
+                (!bearer_enabled || file.is_some())
+                    && explicit_hosts.is_some()
+                    && public_url.is_some(),
+                "Non-loopback bind requires a credential file, explicit allowed hosts and public URL"
+            );
+        }
+        let tokens = if bearer_enabled {
+            let bytes = if let Some(path) = file {
+                read_config_file(&path, "BRIDGE_TOKENS_FILE", true)?
+            } else {
+                let value =
+                    inline.ok_or_else(|| anyhow::anyhow!("Configure fixed bearer credentials"))?;
+                ensure!(
+                    value.len() as u64 <= MAX_TOKEN_FILE,
+                    "BRIDGE_TOKENS too large"
+                );
+                value.into_bytes()
+            };
+            let UniqueStringMap(tokens) = serde_json::from_slice(&bytes).map_err(|_| {
+                anyhow::anyhow!("Invalid token configuration: expected unique agent-to-token map")
+            })?;
+            ensure!(
+                (1..=MAX_AGENTS).contains(&tokens.len())
+                    && tokens.values().all(|s| valid_token(s))
+                    && tokens.values().collect::<BTreeSet<_>>().len() == tokens.len(),
+                "Configure 1–64 unique random bearer tokens of 32–256 characters"
+            );
+            ensure!(tokens.keys().all(|s| valid_agent(s)), "Invalid agent name");
+            tokens
+        } else {
+            BTreeMap::new()
         };
-        let tokens: BTreeMap<String, String> = serde_json::from_slice(&bytes).map_err(|_| {
-            anyhow::anyhow!("Invalid token configuration: expected JSON agent-to-token map")
-        })?;
-        ensure!(
-            (2..=MAX_AGENTS).contains(&tokens.len())
-                && tokens.values().all(|s| valid_token(s))
-                && tokens.values().collect::<BTreeSet<_>>().len() == tokens.len(),
-            "Configure 2–64 unique random bearer tokens of 32–256 characters"
-        );
-        ensure!(tokens.keys().all(|s| valid_agent(s)), "Invalid agent name");
         let hosts = if let Some(hosts) = explicit_hosts {
             let values = hosts
                 .split(',')
@@ -225,6 +243,22 @@ impl Security {
             // The default origin is based on the configured listener, never request headers.
             validate_public_origin(&local_url, &hosts, true)?
         };
+        let oauth = if oauth_enabled {
+            Some(Arc::new(OAuth::load(&public_origin.0)?))
+        } else {
+            None
+        };
+        let oauth_agents = oauth
+            .as_ref()
+            .map_or_else(BTreeSet::new, |auth| auth.agents());
+        ensure!(
+            tokens.keys().all(|name| !oauth_agents.contains(name)),
+            "Fixed bearer and OAuth agent identities must be disjoint"
+        );
+        ensure!(
+            (2..=MAX_AGENTS).contains(&(tokens.len() + oauth_agents.len())),
+            "Configure 2–64 distinct enrolled agents"
+        );
         Ok(Self {
             tokens: Arc::new(
                 tokens
@@ -232,6 +266,7 @@ impl Security {
                     .map(|(id, secret)| (id, token_digest(&secret)))
                     .collect(),
             ),
+            oauth,
             hosts: Arc::new(hosts),
             public_origin,
             addr: SocketAddr::new(bind, port),
@@ -239,26 +274,51 @@ impl Security {
         })
     }
     pub fn agents(&self) -> BTreeSet<String> {
-        self.tokens.keys().cloned().collect()
+        let mut agents: BTreeSet<String> = self.tokens.keys().cloned().collect();
+        if let Some(oauth) = &self.oauth {
+            agents.extend(oauth.agents());
+        }
+        agents
     }
     pub fn hosts(&self) -> Vec<String> {
         self.hosts.iter().cloned().collect()
     }
-    fn authenticate(&self, headers: &HeaderMap) -> Option<String> {
+    pub fn oauth_enabled(&self) -> bool {
+        self.oauth.is_some()
+    }
+    fn authenticate(&self, headers: &HeaderMap) -> OAuthResult {
         let mut values = headers.get_all(header::AUTHORIZATION).iter();
-        let provided = values.next()?.to_str().ok()?.strip_prefix("Bearer ")?;
-        if values.next().is_some() || !valid_token(provided) {
-            return None;
+        let Some((scheme, provided)) = values
+            .next()
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split_once(' '))
+        else {
+            return OAuthResult::Invalid;
+        };
+        if values.next().is_some() || !scheme.eq_ignore_ascii_case("Bearer") {
+            return OAuthResult::Invalid;
         }
-        let provided = token_digest(provided);
-        // Compare all fixed-length digests; do not short-circuit by principal position.
-        let mut agent = None;
-        for (name, token) in self.tokens.iter() {
-            if bool::from(token.ct_eq(&provided)) {
-                agent = Some(name.clone());
+        if valid_token(provided) && !self.tokens.is_empty() {
+            let provided = token_digest(provided);
+            // Compare all fixed-length digests; do not short-circuit by principal position.
+            let mut agent = None;
+            for (name, token) in self.tokens.iter() {
+                if bool::from(token.ct_eq(&provided)) {
+                    agent = Some(name.clone());
+                }
+            }
+            if let Some(agent) = agent {
+                return OAuthResult::Authenticated(agent);
             }
         }
-        agent
+        self.oauth
+            .as_ref()
+            .map_or(OAuthResult::Invalid, |auth| auth.authenticate(provided))
+    }
+    fn auth_challenge(&self, error: Option<&str>) -> String {
+        self.oauth
+            .as_ref()
+            .map_or_else(|| "Bearer".to_owned(), |auth| auth.challenge(error))
     }
     fn valid_host(&self, req: &Request) -> bool {
         let mut values = req.headers().get_all(header::HOST).iter();
@@ -316,6 +376,9 @@ pub fn tool_action(name: &str) -> &'static str {
 pub async fn authorize(State(security): State<Security>, mut req: Request, next: Next) -> Response {
     let transport = match req.uri().path() {
         "/healthz" => "health",
+        "/.well-known/oauth-protected-resource" | "/.well-known/oauth-protected-resource/mcp" => {
+            "oauth_metadata"
+        }
         "/mcp" => "mcp",
         path if path.starts_with("/api/v1/") => "rest",
         path if path.starts_with("/agents/") => "a2a",
@@ -334,14 +397,58 @@ pub async fn authorize(State(security): State<Security>, mut req: Request, next:
     if transport == "health" && req.method() == axum::http::Method::GET {
         return StatusCode::OK.into_response();
     }
-    let Some(agent) = security.authenticate(req.headers()) else {
-        audit(None, transport, "authenticate", "rejected");
+    if transport == "oauth_metadata" {
+        let Some(oauth) = &security.oauth else {
+            return denied(StatusCode::NOT_FOUND, "discovery", "OAuth is disabled");
+        };
+        if req.method() != axum::http::Method::GET {
+            return (
+                StatusCode::METHOD_NOT_ALLOWED,
+                [(header::ALLOW, "GET")],
+                Json(json!({"error":"Method not allowed"})),
+            )
+                .into_response();
+        }
+        return Json(oauth.metadata()).into_response();
+    }
+    // Bound verification (including RSA signatures) as part of the request
+    // concurrency limit before processing untrusted JWTs.
+    let Ok(_permit) = security.concurrency.clone().try_acquire_owned() else {
+        audit(None, transport, "limit", "rejected");
         return (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Bearer")],
-            Json(json!({"error":"Unauthorized"})),
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "1")],
+            Json(json!({"error":"Server busy"})),
         )
             .into_response();
+    };
+    let agent = match security.authenticate(req.headers()) {
+        OAuthResult::Authenticated(agent) => agent,
+        OAuthResult::Invalid => {
+            audit(None, transport, "authenticate", "rejected");
+            let error = req
+                .headers()
+                .contains_key(header::AUTHORIZATION)
+                .then_some("invalid_token");
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, security.auth_challenge(error))],
+                Json(json!({"error":"Unauthorized"})),
+            )
+                .into_response();
+        }
+        OAuthResult::InsufficientScope => {
+            audit(None, transport, "authenticate", "rejected");
+            return (
+                StatusCode::FORBIDDEN,
+                [(
+                    header::WWW_AUTHENTICATE,
+                    security.auth_challenge(Some("insufficient_scope")),
+                )],
+                Json(json!({"error":"Insufficient scope"})),
+            )
+                .into_response();
+        }
     };
     if transport == "mcp" && req.headers().contains_key("mcp-session-id") {
         audit(Some(&agent), transport, "session", "rejected");
@@ -351,15 +458,6 @@ pub async fn authorize(State(security): State<Security>, mut req: Request, next:
         )
             .into_response();
     }
-    let Ok(_permit) = security.concurrency.clone().try_acquire_owned() else {
-        audit(Some(&agent), transport, "limit", "rejected");
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(header::RETRY_AFTER, "1")],
-            Json(json!({"error":"Server busy"})),
-        )
-            .into_response();
-    };
     req.extensions_mut().insert(Principal(agent.clone()));
     req.extensions_mut().insert(security.public_origin.clone());
     let response = next.run(req).await;
