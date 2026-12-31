@@ -83,6 +83,51 @@ jobs:
           docker compose up --build -d --wait --wait-timeout 180
           test "$(docker compose exec -T bridge id -u)" = 10001
           curl --fail --silent http://127.0.0.1:8765/healthz
+      - name: Verify minimal runtime and ECS credential initialization
+        run: |
+          python3 - <<'PY'
+          import json, subprocess
+          from pathlib import Path
+          image = subprocess.check_output(["docker", "compose", "images", "-q", "bridge"], text=True).strip()
+          assert image
+          # Validate the same read-only root and UID/GID used by ECS. The
+          # initializer must work with Alpine BusyBox, not Debian-specific tools.
+          definition = json.loads(Path("ecs-task-definition.json").read_text())
+          init = definition["containerDefinitions"][0]
+          assert init["name"] == "credential-init"
+          base = ["docker", "run", "--rm", "--network", "none", "--read-only",
+                  "--user", "0", "--tmpfs", "/run/bridge-secrets:rw,nosuid,nodev,mode=0700"]
+          settings = {
+              "DATABASE_URL_VALUE": "postgresql://agent_bridge_app:synthetic@db.example.invalid:5432/agent_bridge?sslmode=verify-full",
+              "EXPECTED_DB_HOST": "db.example.invalid",
+              "DATABASE_CA_VALUE": "synthetic-ca",
+              "OAUTH_JWKS_VALUE": "{}",
+              "OAUTH_SUBJECTS_VALUE": "{}",
+              "TOKENS_VALUE": "{}",
+          }
+          args = base + [item for k, v in settings.items() for item in ("--env", k + "=" + v)]
+          check = """
+          test "$(stat -c '%a:%u:%g' /run/bridge-secrets)" = 700:10001:10001
+          for f in database-url rds-ca.pem jwks.json subjects.json; do
+            test "$(stat -c '%a:%u:%g' /run/bridge-secrets/$f)" = 600:10001:10001
+          done
+          if [ "$AUTH_MODE" = mixed ]; then
+            test "$(stat -c '%a:%u:%g' /run/bridge-secrets/tokens.json)" = 600:10001:10001
+          else
+            test ! -e /run/bridge-secrets/tokens.json
+          fi
+          ! apk info -e perl
+          ! apk info -e krb5-libs
+          ! apk info -e glibc
+          """
+          for mode in ("oauth", "mixed"):
+              subprocess.run(args + ["--env", "AUTH_MODE=" + mode, "--entrypoint", "/bin/sh", image,
+                                    "-ec", init["command"][0] + "\n" + check], check=True)
+          invalid = subprocess.run(args + ["--env", "AUTH_MODE=oauth", "--env", "EXPECTED_DB_HOST=wrong.example.invalid",
+                                           "--entrypoint", "/bin/sh", image, "-ec", init["command"][0]],
+                                   capture_output=True)
+          assert invalid.returncode != 0
+          PY
       - name: Authenticated handoff and persistence
         run: |
           python3 - <<'PY'
