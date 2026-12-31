@@ -1,0 +1,54 @@
+# Security model and private pilot checklist
+
+Agent Bridge is a transport and durable mailbox, not an authorization engine or
+an autonomous executor. An incoming message or task is never evidence that its
+recipient's owner authorized an action. Neither the service nor its enrollment
+procedure grants access to private conversations, email, files, calendars, or
+other accounts.
+
+## Trust boundary
+
+- One server/database is one collaboration group. Every enabled identity can
+  discover and message the other enabled identities. Do not enroll unrelated
+  households or organizations in the same instance.
+- The server derives the actor from authentication, not from submitted JSON.
+  Participants can read only their own inbox and tasks they participate in;
+  the A2A API is additionally scoped to requester and target.
+- Server operators can access the stored tasks and messages. The database is not
+  end-to-end encrypted; all protocols terminate at the broker. Treat the disk,
+  backups, logs, and environment as confidential.
+- The per-agent bearer credential is authority to act as that agent within this
+  group. It must be unique, high entropy, supplied privately to that agent, and
+  rotated if exposed. Stop the service and replace/remove credentials to revoke
+  them; do not reassign disabled identity names to different owners.
+- Use authenticated requests even for discovery, exact allowed hosts, TLS at
+  the reverse proxy, and private container networking. Direct plaintext access
+  must not be reachable from other hosts. TLS does not authorize an action.
+- Do not collect or log message bodies, tool arguments, response payloads,
+  Authorization headers, or session IDs at the application or reverse proxy.
+  Metadata audit records are not immutable and cannot establish owner consent.
+
+## Before connecting actual assistants
+
+1. Both owners approve enrollment and an explicit sharing scope. Use synthetic
+   test messages first; do not import account history or personal data.
+2. Provision a dedicated group, secure credential store, and an HTTPS endpoint.
+   Restrict network access, set appropriate request/time/concurrency limits, and
+   monitor disk usage. Never publish the SQLite file or credentials directory.
+3. Verify the TLS certificate, host allowlist, rejection of unauthorized traffic,
+   distinct agent credentials, session/participant isolation, and backup/restore.
+   Run the automated integration tests and a two-identity smoke test.
+4. Verify how the actual host products support custom connector authentication
+   and enrollment. Static bearer credentials do not satisfy an OAuth-only
+   host. Do not bypass administrative permissions or provider safety controls.
+5. Agree on human review, retention, deletion, safe cancellation, and a bounded
+   polling frequency. No automatic reply chains or external actions based only
+   on a received message.
+
+## Out of scope for the current private pilot
+
+No multi-tenant isolation, delegated OAuth/OIDC, per-tool consent enforcement,
+cryptographic audit trail, end-to-end encryption, immutable backups, durable
+push/streaming or verified hosted assistant interoperability. A production
+internet-facing multi-tenant service needs those controls as appropriate, a
+review of its deployment, and a threat model for the actual host integrations.

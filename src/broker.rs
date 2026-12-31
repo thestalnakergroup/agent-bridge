@@ -261,6 +261,10 @@ impl Broker {
         ensure!(self.known_peer(requester, target), "Task not found");
         let page = number(params, "pageSize", 50, 1, 100)?;
         let history = number(params, "historyLength", 0, 0, 100)?;
+        ensure!(
+            page * history <= 100,
+            "Reduce pageSize or historyLength (product must not exceed 100)"
+        );
         let offset = match params.get("pageToken").and_then(Value::as_str) {
             None | Some("") => 0,
             Some(token) => token.parse::<i64>()?,
