@@ -249,7 +249,8 @@ and verifies PostgreSQL persistence across a restart.
   Connect to a dedicated PostgreSQL database with a bounded connection pool,
   transactional schema setup and verified remote database TLS. Start with one private
   collaboration group. See
-  [deployment](docs/deployment.md) and [security](docs/security.md).
+  [deployment](docs/deployment.md), [AWS ECS deployment and migration](docs/aws-ecs-deployment.md)
+  and [security](docs/security.md).
 - **Next:** configure an established external issuer, then verify custom MCP and
   REST connector enrollment in the actual host products with owners' consent.
   JWT resource-server support and discovery are implemented; authorization-code

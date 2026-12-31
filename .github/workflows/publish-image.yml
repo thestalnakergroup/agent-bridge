@@ -1,0 +1,78 @@
+name: Publish Agent Bridge image (ECR)
+
+on:
+  workflow_dispatch:
+    inputs:
+      role_arn:
+        description: Main-branch-only ECR publisher IAM role ARN (optional if repository variable is configured)
+        required: false
+        type: string
+      aws_region:
+        description: AWS region
+        required: true
+        type: string
+        default: us-east-1
+      repository:
+        description: Existing private ECR repository
+        required: true
+        type: string
+        default: agent-bridge
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: publish-agent-bridge
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      AWS_REGION: ${{ inputs.aws_region }}
+      ECR_REPOSITORY: ${{ inputs.repository }}
+      PUBLISHER_ROLE: ${{ inputs.role_arn || vars.AGENT_BRIDGE_ECR_ROLE_ARN }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify input and repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$PUBLISHER_ROLE" =~ ^arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+$ ]]
+          [[ "$AWS_REGION" =~ ^[a-z]{2}-[a-z]+-[0-9]+$ ]]
+          [[ "$ECR_REPOSITORY" =~ ^[a-z0-9][a-z0-9._/-]+$ ]]
+          [[ "$GITHUB_REF" == "refs/heads/main" ]]
+      - name: Assume scoped ECR publisher role
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.PUBLISHER_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+      - name: Log in to ECR
+        id: login
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Build and publish immutable revision
+        env:
+          REGISTRY: ${{ steps.login.outputs.registry }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Use the exact commit SHA tag. Do not overwrite immutable tags.
+          image="$REGISTRY/$ECR_REPOSITORY:$GITHUB_SHA"
+          if digest=$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
+              --image-ids "imageTag=$GITHUB_SHA" --query 'imageDetails[0].imageDigest' --output text 2>/dev/null) \
+              && [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "This commit already has an immutable image; reusing it."
+          else
+            docker build --platform linux/amd64 --tag "$image" .
+            docker push "$image"
+            digest=$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
+              --image-ids "imageTag=$GITHUB_SHA" --query 'imageDetails[0].imageDigest' --output text)
+          fi
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          printf 'Image digest: %s\n' "$digest"
+          printf 'Commit: `%s`\n\nECR digest: `%s`\n\nNo ECS service or task was changed.\n' \
+            "$GITHUB_SHA" "$digest" >> "$GITHUB_STEP_SUMMARY"
