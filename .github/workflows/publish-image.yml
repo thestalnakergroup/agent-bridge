@@ -1,50 +1,70 @@
-name: Publish Agent Bridge image (ECR)
+name: Release Agent Bridge (ECR + optional ECS)
 
 on:
+  release:
+    types: [published]
   workflow_dispatch:
-    inputs:
-      role_arn:
-        description: Main-branch-only ECR publisher IAM role ARN (optional if repository variable is configured)
-        required: false
-        type: string
-      aws_region:
-        description: AWS region
-        required: true
-        type: string
-        default: us-east-1
-      repository:
-        description: Existing private ECR repository
-        required: true
-        type: string
-        default: agent-bridge
 
 permissions:
   contents: read
-  id-token: write
 
 concurrency:
-  group: publish-agent-bridge
+  group: release-agent-bridge
   cancel-in-progress: false
 
 jobs:
   publish:
-    if: github.ref == 'refs/heads/main'
+    if: github.event_name == 'release' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
+      commit: ${{ steps.verify.outputs.commit }}
     env:
-      AWS_REGION: ${{ inputs.aws_region }}
-      ECR_REPOSITORY: ${{ inputs.repository }}
-      PUBLISHER_ROLE: ${{ inputs.role_arn || vars.AGENT_BRIDGE_ECR_ROLE_ARN }}
+      AWS_REGION: ${{ vars.AGENT_BRIDGE_AWS_REGION }}
+      ECR_REPOSITORY: agent-bridge
+      PUBLISHER_ROLE: ${{ vars.AGENT_BRIDGE_ECR_ROLE_ARN }}
     steps:
       - uses: actions/checkout@v4
-      - name: Verify input and repository
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify approved release source and successful main CI
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
         shell: bash
         run: |
           set -euo pipefail
           [[ "$PUBLISHER_ROLE" =~ ^arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+$ ]]
           [[ "$AWS_REGION" =~ ^[a-z]{2}-[a-z]+-[0-9]+$ ]]
-          [[ "$ECR_REPOSITORY" =~ ^[a-z0-9][a-z0-9._/-]+$ ]]
-          [[ "$GITHUB_REF" == "refs/heads/main" ]]
+          commit="$(git rev-parse HEAD)"
+          [[ "$commit" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$commit" == "$GITHUB_SHA" ]]
+          if [[ "$GITHUB_EVENT_NAME" == release ]]; then
+            [[ "$RELEASE_PRERELEASE" == false ]]
+            [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+            [[ "$GITHUB_REF" == "refs/tags/$RELEASE_TAG" ]]
+            [[ "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" == "$commit" ]]
+            git merge-base --is-ancestor "$commit" refs/remotes/origin/main
+          else
+            [[ "$GITHUB_REF" == refs/heads/main ]]
+            [[ "$commit" == "$(git rev-parse refs/remotes/origin/main)" ]]
+          fi
+          # Do not accept a green PR run, a stale run for a different commit,
+          # or a prior success when the latest exact main push CI failed.
+          latest="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+            -f branch=main -f event=push -f head_sha="$commit" -F per_page=100 \
+            --paginate --jq '.workflow_runs[]' | jq -s --arg sha "$commit" \
+              '[.[] | select(.head_sha == $sha and .head_branch == "main" and .event == "push")] | sort_by(.created_at) | last // {}')"
+          jq -e '.status == "completed" and .conclusion == "success"' <<<"$latest" >/dev/null
+          printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
       - name: Assume scoped ECR publisher role
         uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -55,24 +75,109 @@ jobs:
         id: login
         uses: aws-actions/amazon-ecr-login@v2
       - name: Build and publish immutable revision
+        id: publish
         env:
           REGISTRY: ${{ steps.login.outputs.registry }}
+          COMMIT: ${{ steps.verify.outputs.commit }}
         shell: bash
         run: |
           set -euo pipefail
-          # Use the exact commit SHA tag. Do not overwrite immutable tags.
-          image="$REGISTRY/$ECR_REPOSITORY:$GITHUB_SHA"
+          image="$REGISTRY/$ECR_REPOSITORY:$COMMIT"
           if digest=$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
-              --image-ids "imageTag=$GITHUB_SHA" --query 'imageDetails[0].imageDigest' --output text 2>/dev/null) \
+              --image-ids "imageTag=$COMMIT" --query 'imageDetails[0].imageDigest' --output text 2>/dev/null) \
               && [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
             echo "This commit already has an immutable image; reusing it."
           else
             docker build --platform linux/amd64 --tag "$image" .
             docker push "$image"
             digest=$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
-              --image-ids "imageTag=$GITHUB_SHA" --query 'imageDetails[0].imageDigest' --output text)
+              --image-ids "imageTag=$COMMIT" --query 'imageDetails[0].imageDigest' --output text)
           fi
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-          printf 'Image digest: %s\n' "$digest"
-          printf 'Commit: `%s`\n\nECR digest: `%s`\n\nNo ECS service or task was changed.\n' \
-            "$GITHUB_SHA" "$digest" >> "$GITHUB_STEP_SUMMARY"
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          printf 'Commit: `%s`\n\nECR digest: `%s`\n' "$COMMIT" "$digest" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    needs: publish
+    if: vars.AGENT_BRIDGE_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AGENT_BRIDGE_AWS_REGION }}
+      DEPLOY_ROLE: ${{ vars.AGENT_BRIDGE_DEPLOY_ROLE_ARN }}
+      PUBLISHER_ROLE: ${{ vars.AGENT_BRIDGE_ECR_ROLE_ARN }}
+      ECS_CLUSTER: ${{ vars.AGENT_BRIDGE_ECS_CLUSTER }}
+      TASK_FAMILY: agent-bridge
+      ECS_SERVICE: agent-bridge
+      EXECUTION_ROLE_ARN: ${{ vars.AGENT_BRIDGE_EXECUTION_ROLE_ARN }}
+      RUNTIME_SECRET_ARN: ${{ vars.AGENT_BRIDGE_RUNTIME_SECRET_ARN }}
+      DB_HOST: ${{ vars.AGENT_BRIDGE_DB_HOST }}
+      PUBLIC_HOST: ${{ vars.AGENT_BRIDGE_PUBLIC_HOST }}
+      OAUTH_ISSUER: ${{ vars.AGENT_BRIDGE_OAUTH_ISSUER }}
+      LOG_GROUP: /aws/ecs/agent-bridge
+      AUTH_MODE: ${{ vars.AGENT_BRIDGE_AUTH_MODE || 'oauth' }}
+      DB_POOL_SIZE: ${{ vars.AGENT_BRIDGE_DB_POOL_SIZE || '4' }}
+      COMMIT: ${{ needs.publish.outputs.commit }}
+      DIGEST: ${{ needs.publish.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.publish.outputs.commit }}
+          persist-credentials: false
+      - name: Render and validate task definition
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$COMMIT" ]]
+          [[ "$DEPLOY_ROLE" =~ ^arn:aws:iam::([0-9]{12}):role/[A-Za-z0-9+=,.@_/-]+$ ]]
+          account="${BASH_REMATCH[1]}"
+          [[ "$EXECUTION_ROLE_ARN" == arn:aws:iam::"$account":role/* ]]
+          [[ "$PUBLISHER_ROLE" == arn:aws:iam::"$account":role/* ]]
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          [[ "$ECS_CLUSTER" =~ ^[A-Za-z0-9_-]{1,255}$ ]]
+          export APP_IMAGE="$account.dkr.ecr.$AWS_REGION.amazonaws.com/agent-bridge@$DIGEST"
+          umask 077
+          python3 deploy/ecs-render.py > "$RUNNER_TEMP/bridge-task.json"
+          python3 -m unittest discover -s deploy -p test_ecs_render.py
+      - name: Assume scoped ECS deploy role
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.DEPLOY_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+      - name: Check existing service is enabled and healthy
+        shell: bash
+        run: |
+          set -euo pipefail
+          aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" --include TAGS > "$RUNNER_TEMP/service-before.json"
+          jq -e --arg family "$TASK_FAMILY" '
+            (.failures | length) == 0 and (.services | length) == 1 and
+            (.services[0] | .status == "ACTIVE" and .desiredCount == 1 and .runningCount == 1 and .pendingCount == 0 and
+              (.tags | any(.key == "Project" and .value == "agent-bridge")) and
+              (.taskDefinition | test("/" + $family + ":[0-9]+$")) and
+              .networkConfiguration.awsvpcConfiguration.assignPublicIp == "DISABLED" and
+              .deploymentConfiguration.maximumPercent == 100 and
+              .deploymentConfiguration.minimumHealthyPercent == 0 and
+              .deploymentConfiguration.deploymentCircuitBreaker.enable == true and
+              .deploymentConfiguration.deploymentCircuitBreaker.rollback == true and
+              (.deployments | length) == 1 and
+              .deployments[0].status == "PRIMARY" and .deployments[0].rolloutState == "COMPLETED")
+          ' "$RUNNER_TEMP/service-before.json" >/dev/null
+      - name: Register and roll out only the approved service
+        shell: bash
+        run: |
+          set -euo pipefail
+          task="$(aws ecs register-task-definition --cli-input-json "file://$RUNNER_TEMP/bridge-task.json" --tags key=Project,value=agent-bridge --query 'taskDefinition.taskDefinitionArn' --output text)"
+          [[ "$task" =~ ^arn:aws:ecs:$AWS_REGION:[0-9]{12}:task-definition/agent-bridge:[0-9]+$ ]]
+          # Re-check immediately before mutation; never enable a stopped service.
+          current="$(aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE")"
+          prior="$(jq -r '.services[0].taskDefinition' "$RUNNER_TEMP/service-before.json")"
+          jq -e --arg prior "$prior" '.services[0] | .desiredCount == 1 and .runningCount == 1 and .taskDefinition == $prior and (.deployments | length) == 1' <<<"$current" >/dev/null
+          aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" --task-definition "$task" --query 'service.taskDefinition' --output text >/dev/null
+          aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"
+          result="$(aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE")"
+          jq -e --arg task "$task" '.services[0] | .taskDefinition == $task and .desiredCount == 1 and .runningCount == 1 and .pendingCount == 0 and (.deployments | length) == 1 and .deployments[0].taskDefinition == $task and .deployments[0].rolloutState == "COMPLETED"' <<<"$result" >/dev/null
+          printf 'Verified running release commit: `%s`\n\nImage digest: `%s`\n' "$COMMIT" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"

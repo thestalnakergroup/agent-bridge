@@ -376,22 +376,83 @@ References: [ECS task definition parameters](https://docs.aws.amazon.com/AmazonE
 [Fargate pricing](https://aws.amazon.com/fargate/pricing/).
 
 
-## Optional manual GitHub ECR publish workflow
+## 8. Release-driven delivery (normal path after bootstrap)
 
-The separate `Publish Agent Bridge image (ECR)` workflow mirrors a typical
-ECS repository deployment workflow without coupling a push to a live service.
-Configure the repository variable `AGENT_BRIDGE_ECR_ROLE_ARN` privately, or
-supply the pre-approved ECR-only publisher role ARN when starting the manual
-workflow on `main`. The role's GitHub OIDC trust should constrain
-`token.actions.githubusercontent.com:aud` to `sts.amazonaws.com` and
-`token.actions.githubusercontent.com:sub` to the exact owner/repository
-and `refs/heads/main`. Permit ECR authentication and publishing only to the
-dedicated repository; do not grant ECS deployment, IAM, database, Secrets
-Manager or general cloud access to the build workflow.
+The normal CD path is [publish-image.yml](../.github/workflows/publish-image.yml).
+A published stable GitHub release tagged `vMAJOR.MINOR.PATCH` (for example,
+`v0.2.0`) builds/publishes the exact release commit to the existing private,
+immutable ECR repository. Draft and prerelease artifacts are not deployed.
+A manually dispatched run from main is the fallback for controlled republish or
+redeploy. The workflow checks exact checked-out commit, main ancestry or main
+tip for manual fallback, and the latest successful **main push** CI for that
+same commit. Green pull-request CI alone is insufficient. Wait for CI before
+publishing; if CI is still pending, use the controlled fallback or rerun the
+same release workflow once CI succeeds. Do not move or reuse release tags.
+Restrict creation/movement/deletion of `v*` tags using GitHub repository
+rulesets and protect main; review who can publish releases and edit workflows.
+The software gate does not replace repository protections.
 
-The workflow builds a Linux/amd64 image, pushes an immutable commit-SHA tag,
-and reports the returned ECR digest. It reuses an existing digest if that
-commit was already published. It does **not** create a repository, register a
-task definition, start services, update a listener, or access credentials for
-the broker. Inspect the ECR image scan and use the digest with the renderer
-only after approval of the database, issuer, and runtime gates above.
+Configure these repository variables in GitHub Settings -> Secrets and
+variables -> Actions -> Variables. These are deployment identifiers and public
+issuer/host configuration, **not actual credential values**; do not commit
+their real values to the public repo.
+
+| Variable | Meaning |
+| --- | --- |
+| `AGENT_BRIDGE_AWS_REGION` | Approved AWS region |
+| `AGENT_BRIDGE_ECR_ROLE_ARN` | Scoped OIDC publisher role |
+| `AGENT_BRIDGE_DEPLOY_ENABLED` | Exact string `true` only when live CD approved; otherwise publish-only |
+| `AGENT_BRIDGE_DEPLOY_ROLE_ARN` | Separate scoped ECS OIDC deploy role |
+| `AGENT_BRIDGE_ECS_CLUSTER` | Existing cluster name (not ARN) |
+| `AGENT_BRIDGE_EXECUTION_ROLE_ARN` | Existing app task execution role |
+| `AGENT_BRIDGE_RUNTIME_SECRET_ARN` | Exact app runtime Secrets Manager ARN, not its value |
+| `AGENT_BRIDGE_DB_HOST` | Approved RDS writer endpoint |
+| `AGENT_BRIDGE_PUBLIC_HOST` | Canonical HTTPS DNS hostname |
+| `AGENT_BRIDGE_OAUTH_ISSUER` | Exact approved HTTPS issuer |
+| `AGENT_BRIDGE_AUTH_MODE` | Optional `oauth` default, explicitly `mixed` only if approved |
+| `AGENT_BRIDGE_DB_POOL_SIZE` | Optional 4 default; reviewed within DB capacity |
+
+Repository, family, ECS service and log group remain fixed:
+`agent-bridge` and `/aws/ecs/agent-bridge`. Both workflow AWS roles must
+trust only the expected GitHub OIDC provider, STS audience and exact immutable
+repository identity for the protected main and eligible version-tag refs.
+GitHub release jobs receive a **tag** ref subject, not a main ref, even if
+the commit came from main. Configure the account role trust accordingly.
+Never broaden trust to all repositories or PR events. The publisher may
+describe/publish only the Agent Bridge ECR repository, plus authorization
+token retrieval. The deployment role needs only the intended service
+DescribeServices/UpdateService, Agent Bridge family RegisterTaskDefinition
+tagged `Project=agent-bridge` and restricted TagResource at registration,
+and PassRole for exact Agent Bridge execution role (ECS tasks only). Verify
+AWS's current resource/condition support for each policy. The deploy role
+does not need GetSecretValue, IAM data reads, ECR push, ALB/DNS, RDS, service
+creation or task launch rights. The service itself must carry
+`Project=agent-bridge` from bootstrap. Retain immutable commit-tagged images
+for rollbacks; do not allow arbitrary principals to publish commit tags.
+
+Publish finishes even with CD disabled. Enabling the repository variable is
+**not** a bootstrap operation: first finish sections 1–5 and independently
+verify a healthy, running service at desired count 1. The deploy job refuses
+zero desired count, pending/incomplete deployments, untagged services,
+unexpected task family/network configuration, and missing circuit breaker.
+It registers a new tagged definition referencing the immutable ECR digest,
+updates the exact existing service (only task-definition ARN), waits for
+stable service, and checks that the requested revision is the sole
+completed deployment and is running at desired count 1. A silent circuit
+breaker rollback is a failure, not a green/CD success. This service-level
+check is not evidence of user-facing authorization or application-level
+database correctness; retain smoke tests and alarms after deployment.
+
+Use release notes to flag migrations and review compatibility/backups before
+publishing. Temporarily set `AGENT_BRIDGE_DEPLOY_ENABLED=false` for a release
+requiring exclusive operator cutover or an irreversible migration. Do not
+keep deploying if invariant checks fail; inspect the previous service
+revision, CloudWatch safe lifecycle logs and target health. If the ECS
+deployment circuit breaker rolls back, verify old revision healthy and DB
+schema compatibility before any retry. For a manual rollback, use a specific
+previously reviewed task ARN and verify the same conditions; never rebuild
+an untracked old tag. If an operator is intentionally freezing or migrating
+the service, disable CD and wait for in-flight workflow completion **before**
+scaling to zero or making changes. GitHub workflow concurrency serializes
+release/manual runs but not independent AWS operator actions; coordinate
+maintenance explicitly.
