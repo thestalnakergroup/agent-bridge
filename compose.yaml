@@ -1,4 +1,4 @@
-# Default: local-only pilot. Never publish this service to 0.0.0.0.
+# Default: local-only pilot. Do not expose the app or database on all host interfaces.
 name: agent-bridge
 services:
   bridge:
@@ -13,9 +13,13 @@ services:
     stop_grace_period: 30s
     pids_limit: 128
     mem_limit: 512m
+    depends_on:
+      db:
+        condition: service_healthy
     environment:
       PORT: "8765"
-      BRIDGE_DB: /var/lib/agent-bridge/bridge.sqlite3
+      DATABASE_URL_FILE: /run/secrets/database_url
+      BRIDGE_ALLOW_INSECURE_DB: "true"
       BRIDGE_BIND_ADDR: "0.0.0.0"
       BRIDGE_PUBLIC_URL: "http://127.0.0.1:8765"
       BRIDGE_ALLOWED_HOSTS: "127.0.0.1:8765,localhost:8765"
@@ -25,10 +29,48 @@ services:
       - "127.0.0.1:8765:8765"
     secrets:
       - bridge_tokens
-    volumes:
-      - bridge_data:/var/lib/agent-bridge
+      - database_url
+    networks:
+      - default
+      - database
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=32m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+  db:
+    # Official PostgreSQL 17 image, immutable multi-architecture manifest.
+    image: postgres:17-bookworm@sha256:b05ed042e6779f57c6a9b67eb475035c254a7ac8b6dfb1280491aa5bd83da3b8
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: agent_bridge
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_admin_password
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    secrets:
+      - pg_admin_password
+      - pg_app_password
+    # The official entrypoint initializes the volume and then drops to postgres.
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./deploy/pg-init.sh:/docker-entrypoint-initdb.d/010-bridge.sh:ro
+    networks:
+      - database
+    # No published database port. Require TCP readiness after initialization.
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "bridge_app", "-d", "agent_bridge"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 15s
+    stop_grace_period: 60s
+    pids_limit: 128
+    mem_limit: 512m
+    shm_size: 128m
+    security_opt:
+      - no-new-privileges:true
     logging:
       driver: json-file
       options:
@@ -37,5 +79,14 @@ services:
 secrets:
   bridge_tokens:
     file: ${BRIDGE_TOKEN_FILE:-./deploy/tokens.json}
+  database_url:
+    file: ${BRIDGE_DATABASE_URL_FILE:-./secrets/database-url}
+  pg_admin_password:
+    file: ${BRIDGE_PG_ADMIN_PASSWORD_FILE:-./secrets/pg-admin-password}
+  pg_app_password:
+    file: ${BRIDGE_PG_APP_PASSWORD_FILE:-./secrets/pg-app-password}
+networks:
+  database:
+    internal: true
 volumes:
-  bridge_data:
+  postgres_data:

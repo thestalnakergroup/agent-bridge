@@ -8,8 +8,40 @@ permissions:
 jobs:
   tests:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-bookworm@sha256:b05ed042e6779f57c6a9b67eb475035c254a7ac8b6dfb1280491aa5bd83da3b8
+        env:
+          POSTGRES_USER: bridge_test
+          POSTGRES_PASSWORD: bridge_test
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U bridge_test -d postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      BRIDGE_TEST_DATABASE_URL: postgresql://bridge_test:bridge_test@127.0.0.1:5432/postgres?sslmode=disable
+      BRIDGE_ALLOW_INSECURE_DB: "true"
+      BRIDGE_TEST_TLS_CA_FILE: /tmp/bridge-ci-server.crt
     steps:
       - uses: actions/checkout@v4
+      - name: Configure disposable database TLS certificate
+        env:
+          DB_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=bridge-ci-test' -addext 'subjectAltName=IP:127.0.0.1' -keyout /tmp/bridge-ci-server.key -out /tmp/bridge-ci-server.crt
+          docker cp /tmp/bridge-ci-server.key "$DB_CONTAINER":/tmp/bridge-ci-server.key
+          docker cp /tmp/bridge-ci-server.crt "$DB_CONTAINER":/tmp/bridge-ci-server.crt
+          docker exec -u root "$DB_CONTAINER" chown postgres:postgres /tmp/bridge-ci-server.key /tmp/bridge-ci-server.crt
+          docker exec -u root "$DB_CONTAINER" chmod 600 /tmp/bridge-ci-server.key
+          docker exec "$DB_CONTAINER" psql -U bridge_test -d postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET ssl_cert_file TO '/tmp/bridge-ci-server.crt'"
+          docker exec "$DB_CONTAINER" psql -U bridge_test -d postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET ssl_key_file TO '/tmp/bridge-ci-server.key'"
+          docker exec "$DB_CONTAINER" psql -U bridge_test -d postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET ssl TO 'on'"
+          docker exec "$DB_CONTAINER" psql -U bridge_test -d postgres -v ON_ERROR_STOP=1 -c 'SELECT pg_reload_conf()'
+          timeout 30 bash -c 'until [ "$(docker exec "$DB_CONTAINER" psql -U bridge_test -d postgres -Atc "SHOW ssl")" = "on" ]; do sleep 1; done'
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
@@ -30,9 +62,16 @@ jobs:
           python3 deploy/generate_tokens.py --output deploy/tokens.json agent_a agent_b
           sudo chgrp 10001 deploy/tokens.json
           chmod 0440 deploy/tokens.json
+          python3 deploy/generate_database_secrets.py
+          sudo chgrp 999 secrets/pg-admin-password secrets/pg-app-password
+          chmod 0440 secrets/pg-admin-password secrets/pg-app-password
+          sudo chgrp 10001 secrets/database-url
+          chmod 0440 secrets/database-url
       - name: Validate Compose and HTTPS override
         run: |
           docker compose config --quiet
+          docker compose config --format json | python3 -c 'import json,sys; c=json.load(sys.stdin); assert not c["services"]["db"].get("ports"), "Database exposed"; assert c["networks"]["database"]["internal"]'
+          BRIDGE_PUBLIC_HOST=bridge.example.invalid BRIDGE_AURORA_CA_FILE=/tmp/synthetic-ca.pem BRIDGE_AURORA_URL_FILE=/tmp/synthetic-db-url docker compose -f compose.yaml -f deploy/compose.https.yaml -f deploy/compose.aurora.yaml config --format json | python3 -c 'import json,sys; c=json.load(sys.stdin); s=c["services"]; assert not s["bridge"].get("depends_on"); assert s["bridge"]["environment"]["BRIDGE_ALLOW_INSECURE_DB"] == "false"; assert "db" not in s or "local-db" in s["db"].get("profiles", [])'
           BRIDGE_PUBLIC_HOST=bridge.example.invalid docker compose -f compose.yaml -f deploy/compose.https.yaml config --format json | python3 -c 'import json, sys; c=json.load(sys.stdin); assert not c["services"]["bridge"].get("ports"), "HTTPS override exposes backend"; assert c["services"]["proxy"]["ports"]'
           BRIDGE_PUBLIC_HOST=bridge.example.invalid docker compose -f compose.yaml -f deploy/compose.https.yaml run --rm --no-deps proxy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
       - name: Start local pilot with synthetic file credentials
@@ -64,7 +103,8 @@ jobs:
           task = call("agent_a", "create_task", {"recipient":"agent_b","title":"CI smoke","details":"Synthetic task","request_id":"container-ci"})
           assert call("agent_b", "get_task", {"task_id":task["task_id"]})["task"]["title"] == "CI smoke"
           PY
-          docker compose restart bridge
+          docker compose stop bridge
+          docker compose restart db
           docker compose up -d --wait --wait-timeout 90
           python3 - <<'PY'
           import json, urllib.request
@@ -83,4 +123,4 @@ jobs:
         if: always()
         run: |
           BRIDGE_PUBLIC_HOST=bridge.example.invalid docker compose -f compose.yaml -f deploy/compose.https.yaml down --volumes --remove-orphans
-          rm -f deploy/tokens.json
+          rm -f deploy/tokens.json secrets/pg-admin-password secrets/pg-app-password secrets/database-url

@@ -1,0 +1,18 @@
+# Opt-in remote database override. Use AFTER the HTTPS override, if any.
+# The app uses a provisioned and independently approved Aurora PostgreSQL writer.
+# No database is provisioned or modified by Compose except the app's schema migrations.
+services:
+  bridge:
+    depends_on: !reset {}
+    networks: !override [default]
+    environment:
+      BRIDGE_ALLOW_INSECURE_DB: "false"
+      DATABASE_CA_FILE: /etc/agent-bridge/rds-ca.pem
+    volumes:
+      - ${BRIDGE_AURORA_CA_FILE:?Set path to verified RDS CA bundle}:/etc/agent-bridge/rds-ca.pem:ro
+  db:
+    profiles:
+      - local-db
+secrets:
+  database_url:
+    file: ${BRIDGE_AURORA_URL_FILE:?Set path to secret containing Aurora connection URL}

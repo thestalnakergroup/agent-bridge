@@ -25,6 +25,13 @@ python3 deploy/generate_tokens.py agent_a agent_b
 sudo chgrp 10001 deploy/tokens.json
 chmod 0440 deploy/tokens.json
 
+# Disposable local development database only (not Aurora credentials).
+python3 deploy/generate_database_secrets.py
+sudo chgrp 999 secrets/pg-admin-password secrets/pg-app-password
+chmod 0440 secrets/pg-admin-password secrets/pg-app-password
+sudo chgrp 10001 secrets/database-url
+chmod 0440 secrets/database-url
+
 docker compose config --quiet
 docker compose up --build -d --wait
 curl --fail --silent http://127.0.0.1:8765/healthz
@@ -40,14 +47,21 @@ host allowlist are only for this test; never change the published interface to
 tunnel, from an already authorized device, for a temporary remote developer test
 rather than exposing the HTTP port.
 
-Persisted messages and tasks live in the named volume `bridge_data`. Audit events
-are emitted to stderr and retained separately by Docker's bounded JSON logs. A
-routine `docker compose down` keeps this data. **Do not use `down -v` or volume
-pruning on an instance whose data matters.** The broker runs as UID/GID 10001,
-with all Linux capabilities dropped, a read-only root filesystem, a bounded
-scratch tmpfs, bounded process/memory limits, and a private writable data
-directory. If previously created volumes have different ownership, stop and fix
-only those directories' ownership; do not run the broker as root.
+Persisted messages and tasks live in PostgreSQL's named volume
+`postgres_data`; the broker has no local database volume. The official PostgreSQL
+image initializes as a privileged bootstrap role and starts as its nonroot
+postgres user. The broker connects as a separate, non-superuser role
+`bridge_app` which can create and maintain its schema but cannot create
+databases/roles. Initialization runs only for a fresh volume, so regenerating
+credentials will not rotate an existing role. The database is on a separate
+internal Docker network with no published ports; local Compose explicitly allows
+non-TLS DB connections only to its local pilot database host.
+
+Audit events are emitted to stderr and retained separately by Docker's bounded
+JSON logs. A routine `docker compose down` keeps this data. **Do not use
+`down -v` or volume pruning on an instance whose data matters.** The broker runs
+as UID/GID 10001, with all Linux capabilities dropped, a read-only root
+filesystem, a bounded scratch tmpfs, and bounded process/memory limits.
 
 The file-backed Compose secret appears to the broker at
 `/run/secrets/bridge_tokens`; its UID/GID/mode come from the host file, not from
@@ -81,7 +95,7 @@ PY
 ```
 
 The health endpoint checks process availability, not the full task flow; check
-authenticated requests as well. Rust, Debian, and Caddy base images are pinned to verified multi-architecture
+authenticated requests as well. Rust, Debian, PostgreSQL, and Caddy base images are pinned to verified multi-architecture
 manifest digests. Review and update these pins regularly to get security fixes;
 rebuild with locked Rust dependencies and scan each resulting release image.
 APT packages are resolved at build time, so the final image is not guaranteed
@@ -146,73 +160,164 @@ Do not print task contents or credentials during smoke tests. Complete the
 cross-agent tests with synthetic messages through known, consented clients
 before using the service for actual people or sensitive data.
 
-## 3. Operations
+## 3. Remote Aurora PostgreSQL pilot and future ECS
 
-Use the same Compose files and project name on every command. If using HTTPS,
-prefix these examples with the two `-f` flags from section 2.
+**Do not deploy or provision resources from this template without an approved
+design and cost estimate.** Aurora is PostgreSQL-compatible, and the application
+uses a standard PostgreSQL connection rather than an AWS-specific data plane.
+Use a dedicated database and role for Agent Bridge, not a clinic's database,
+schema, credentials or patient data. This pilot is not a HIPAA workload and
+must not connect to a health-record/PHI environment. Keep it isolated at the
+account/VPC/database and least-privilege role boundaries appropriate to the
+deployment.
 
-**Token rotation:** Stop accepting new work, generate a fresh file with separate
-tokens and secure permissions, move it into the configured path, then run
-`docker compose up -d --force-recreate bridge`. Tokens are loaded at process
-startup, and file bind mounts may retain old inodes; a plain restart is not an
-adequate guarantee of mounting the new file. Distribute each replacement through
-the approved secret channel. Verify the old token no longer authenticates and
-the new one works. Remove the obsolete secret from the approved credential
-store and encrypted backups in accordance with the retention policy. Removing
-an enrolled identity prevents future authentication with that token; it does
-not delete stored data or permit a new owner to safely reuse that identity name.
-Document and investigate suspected credential compromise.
+Before connecting:
 
-**Back up and test restoration:** Schedule encrypted, access-restricted backups
-outside this repository. Database backups contain message/task content; preserve
-required audit logs separately. Do not upload either to public repositories,
-unencrypted shares or logs. Do not
-copy a live SQLite database or ignore possible journal/WAL files. For a small
-pilot, stop the broker gracefully and archive the whole state directory:
+- Create a separate encrypted Aurora PostgreSQL database, e.g. `agent_bridge`,
+  and a dedicated non-administrator login (e.g. `bridge_app` with NO SUPERUSER,
+  NO CREATEDB, NO CREATEROLE, NO REPLICATION). Grant CONNECT and USAGE/CREATE
+  only in the application's dedicated schema/database for schema setup. Do not
+  grant the cluster administrator credential to the task. For a mature
+  deployment, separate migration and runtime roles when the migration flow
+  supports that separation.
+- Use the Aurora **writer** endpoint, in private subnets; permit port 5432 from
+  only the approved bridge task/host security group. No public DB endpoint.
+- Require encrypted PostgreSQL transport at the database (`rds.force_ssl` as
+  supported by the engine). Validate the server hostname and certificate against
+  the current [AWS RDS CA trust bundle](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/UsingWithRDS.SSL.html).
+  The bridge's TLS connector verifies the server certificate and hostname; use
+  `DATABASE_CA_FILE` for the RDS CA bundle and never enable the insecure local
+  option for Aurora. Use the actual writer DNS endpoint (not an IP or an
+  unverified alias).
+- Store the DB connection URL and bearer token JSON in protected secret storage,
+  e.g. AWS Secrets Manager; never embed them in a task definition, image, Git
+  repository, log stream or build argument. Deliver read-only files with
+  restrictive Unix permissions and access only for the bridge task identity.
+
+The remote database override is opt-in and prevents the local database service
+from starting. Create the database/role and prepare the secret files separately.
+The secret URL file contains a PostgreSQL URL of the form
+`postgresql://bridge_app:<percent-encoded-password>@<aurora-writer-endpoint>:5432/agent_bridge?sslmode=require`
+(the driver uses TLS with hostname and certificate verification; "require"
+selects TLS, not an insecure no-verify mode in Agent Bridge). Create this file
+through an approved secret-delivery mechanism rather than typing the URL into
+shell history. Ensure it is owned/readable by the broker's UID/GID and not
+world-readable. CA bundles are public trust material but must be obtained from
+a trusted source; make them non-writable by the container. The following
+commands contain paths only, not credentials:
 
 ```sh
-# Choose an existing secure, encrypted backup destination outside the repo.
+export BRIDGE_TOKEN_FILE=/secure/bridge/tokens.json
+export BRIDGE_AURORA_URL_FILE=/secure/bridge/database-url
+export BRIDGE_AURORA_CA_FILE=/secure/bridge/rds-ca.pem
+# Optional public HTTPS ingress, only after hostname and access review.
+export BRIDGE_PUBLIC_HOST=bridge.example.com
+docker compose -f compose.yaml -f deploy/compose.https.yaml -f deploy/compose.aurora.yaml config --quiet
+# Do not start until the DB endpoint, secret mounts, TLS and access scope are verified:
+docker compose -f compose.yaml -f deploy/compose.https.yaml -f deploy/compose.aurora.yaml up --build -d --wait
+```
+
+The Aurora override intentionally leaves the disabled local DB under the
+`local-db` profile; do not enable that profile while using the Aurora override.
+Never use the disposable local credential generator for a remote DB. Omit the
+HTTPS override if performing an approved, loopback-only developer smoke test.
+Verified PostgreSQL TLS is still required for the DB connection. Check a synthetic write/read
+and a known-invalid credential; if TLS fails, fix trust roots or hostname.
+
+For eventual ECS: build the same image into an approved registry, run as
+UID 10001 with a read-only root filesystem, bounded task resources and one
+replica initially. The service's DB pool limit controls connection usage; size
+the pool and task count together. The task needs an ingress health check and
+TLS termination at an authorized private gateway or load balancer; the
+container is not a public TLS server. Use private task networking with scoped
+ingress from the approved ingress target and DB egress to the Aurora SG.
+ECS can retrieve scoped Secrets Manager secrets; use a reviewed delivery
+mechanism to write them into a private task-scoped shared volume with 0600/0440
+permissions before starting the application. The task execution role pulls
+images and ships logs; the app should have no broad AWS permissions and no
+cluster-admin database credentials. This guide does not register a task,
+create a cluster, or modify account resources.
+
+**CloudWatch logging:** keep the structured metadata-only application audit
+records on stderr. When deploying ECS, configure the `awslogs` driver using
+a pre-created restricted CloudWatch Logs group and the task execution role
+(`logs:CreateLogStream`, `logs:PutLogEvents` scoped to the log group/streams).
+Start with 30-day retention, subject to the approved retention policy.
+Monitor failures, latency, task state and restarts; add correlation IDs and
+task lifecycle telemetry only without including user message bodies, secrets
+or raw authorization headers. Audit log access separately, enable encryption,
+and use budget-conscious alerting. DB query logging must also avoid logging
+bound parameters/passwords or stored message bodies.
+
+## 4. Operations
+
+### Credential rotation and lifecycle
+
+Stop accepting new work, generate replacement agent credentials securely,
+move the file into the configured path, then recreate the bridge container.
+File bind mounts may retain old inodes; a plain restart does not guarantee
+the new file is mounted. Confirm old tokens are rejected and new tokens work.
+Distribute only each participant's own token and revoke compromised identities.
+Removing an enrolled identity prevents future authentication, but does not
+delete their stored data or permit identity reassignment.
+
+For PostgreSQL, rotate the database role password through an independently
+authorized administrator/secret manager workflow, update the URL file and
+recreate the broker (including its connection pool). Coordinate a maintenance
+window so active workers drain before switching credentials. Never regenerate
+local passwords against an existing volume as a substitute for rotation;
+PostgreSQL initializes only on first startup.
+
+### Backup and recovery
+
+For a local development pilot, use PostgreSQL's logical backup tools, not
+a copy of a live data directory. Keep the archive on restricted encrypted
+storage outside the repository and protect it just as you protect the DB.
+The example uses the local postgres administrator inside the DB container
+and a private local socket; do not copy or print any password.
+
+```sh
 umask 077
-archive="/secure/backups/bridge-$(date +%Y%m%d-%H%M%S).tar"
-docker compose stop bridge
-# Use --no-deps to ensure the broker itself remains stopped; no service ports.
-docker compose run --rm --no-deps -T bridge \
-  tar -C /var/lib/agent-bridge -cf - . > "$archive"
-tar -tf "$archive" >/dev/null
-docker compose up -d --wait bridge
+archive="/secure/backups/bridge-$(date +%Y%m%d-%H%M%S).dump"
+docker compose exec -T db pg_dump -U postgres -d agent_bridge -Fc > "$archive"
+# Inspect object metadata without exposing message contents:
+docker compose exec -T db pg_restore --list < "$archive" >/dev/null
 ```
 
-Ensure backup creation and validation succeeded (check exit statuses) before
-restarting or declaring a backup usable. To rehearse recovery, create a fresh,
-isolated project with a **new** volume, extract only a verified operator-created
-archive, and run SQLite's integrity check. Do not expose restored sensitive data
-or overwrite the running instance.
+Rehearse a restore into a separate, fresh database/volume and isolated project
+with appropriate role setup (use `pg_restore` and a synthetic data integrity
+smoke test). Never restore over the live database. Logical backups contain
+application content; audit log backups are separate. For Aurora, configure
+encrypted automated backups and point-in-time recovery with approved retention
+and test restoring to a separately authorized cluster before cutover. Avoid
+using live or patient data in a test.
 
-```sh
-# Specify a NEW project name, and do not start its network-facing services.
-docker compose -p bridge-restore-test run --rm --no-deps -T bridge \
-  tar -C /var/lib/agent-bridge -xf - < "$archive"
-docker compose -p bridge-restore-test run --rm --no-deps -T bridge \
-  sqlite3 -readonly /var/lib/agent-bridge/bridge.sqlite3 'PRAGMA integrity_check;'
-# Expected: ok. Retain or securely remove the isolated rehearsal volume.
-```
+### Migration and rollback
 
-A planned disaster recovery cutover uses a validated fresh volume, never
-blindly overwrites the existing DB, and separately restores or rotates secrets.
-Encrypt the volume's backing storage and backup destination; SQLite is not
-encrypted by the packaging itself.
+The earlier prototype used SQLite; this release uses PostgreSQL and does not
+import or modify old SQLite files. For the current synthetic pilot, create a
+fresh DB. If a future operator must retain prior data, stop all writers, make
+verified backups, build an explicit reviewed migration with mapping and row
+count/idempotency validation on isolated data, then cut over. Do not point new
+software to an old data directory. Take a verified backup before migrations;
+if a release cannot use the new schema, roll back to the tested previous
+software/schema combination or restore into a separate database and cut over
+after approval. Never assume schema upgrades are automatically reversible.
 
-**Monitoring and retention:** Observe container health, bounded application
-logs, disk space (including volume and backup growth), TLS expiry, auth failures
-and service restarts. Verify logs contain no bearer values or message bodies;
-restrict audit access, rotate logs and review records. Set a retention/deletion
-policy covering both message content and audit data, and implement it before
-real sensitive work. Cap request rates and total retained data at the deployment
-edge or broker as applicable. This packaging is for one instance with one local
-durable volume; no horizontal replication or shared network-filesystem SQLite.
+### Monitoring and retention
+
+Observe database connection usage, lock waits, storage, backups, health,
+certificate expiry, authentication failures, bounded logs and service
+restarts. Set a retention and deletion policy covering both message content
+and audit data before real shared work. Cap request rates, total retained
+data and connection pool concurrency. Begin with a single broker replica;
+validate concurrent behavior, migrations, and retries under failover before
+scaling deployment.
 
 References: [Docker secrets](https://docs.docker.com/compose/how-tos/use-secrets/),
 [Compose merge overrides](https://docs.docker.com/reference/compose-file/merge/),
-[Docker port publishing](https://docs.docker.com/engine/network/port-publishing/),
-[Caddy automatic HTTPS](https://caddyserver.com/docs/automatic-https),
-[Caddy reverse proxy](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy).
+[PostgreSQL official image](https://hub.docker.com/_/postgres),
+[PostgreSQL backup and restore](https://www.postgresql.org/docs/current/backup.html),
+[Amazon RDS TLS](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/UsingWithRDS.SSL.html),
+[ECS CloudWatch logging](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/using_awslogs.html),
+[Caddy automatic HTTPS](https://caddyserver.com/docs/automatic-https).

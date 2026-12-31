@@ -1,5 +1,7 @@
 """Adversarial black-box tests. All identities, messages, and credentials are synthetic."""
 import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 import os
 from pathlib import Path
 import secrets
@@ -8,14 +10,19 @@ import subprocess
 import tempfile
 import time
 import unittest
+from urllib.parse import urlsplit, urlunsplit
+
+import psycopg
 
 import httpx
+from postgres_fixture import TestDatabase
 
 BINARY = Path("target/debug/agent-bridge").resolve()
 CONFIG_KEYS = {
     "BRIDGE_TOKENS", "BRIDGE_TOKENS_FILE", "BRIDGE_BIND_ADDR",
     "BRIDGE_ALLOWED_HOSTS", "BRIDGE_PUBLIC_URL", "BRIDGE_ALLOW_INSECURE_LOCAL_HTTP",
-    "BRIDGE_DB", "PORT",
+    "BRIDGE_DB", "PORT", "DATABASE_URL", "DATABASE_URL_FILE",
+    "BRIDGE_ALLOW_INSECURE_DB", "DATABASE_CA_FILE", "DB_POOL_SIZE", "BRIDGE_DB_CA_FILE",
 }
 
 
@@ -26,10 +33,13 @@ def allocate_port(address="127.0.0.1"):
 
 
 class Server:
-    def __init__(self, overrides=None, *, file_credentials=False, credential_mode=0o600):
+    def __init__(self, overrides=None, *, file_credentials=False, credential_mode=0o600,
+                 database_tls=False, database_host=None, database=None, tokens=None):
         self.tmp = tempfile.TemporaryDirectory(prefix="bridge-security-")
         self.directory = Path(self.tmp.name)
-        self.tokens = {
+        self.owns_database = database is None
+        self.database = database if database is not None else TestDatabase()
+        self.tokens = tokens if tokens is not None else {
             actor: secrets.token_urlsafe(36)
             for actor in ("requester", "assignee", "bystander")
         }
@@ -41,12 +51,28 @@ class Server:
         self.env = {
             key: value for key, value in os.environ.items() if key not in CONFIG_KEYS
         }
+        database_url = self.database.url
+        if database_tls:
+            parsed = urlsplit(database_url)
+            netloc = parsed.netloc
+            if database_host:
+                credentials = netloc.rsplit("@", 1)[0] + "@" if "@" in netloc else ""
+                netloc = credentials + database_host + ":" + str(parsed.port or 5432)
+            database_url = urlunsplit(
+                (parsed.scheme, netloc, parsed.path, "sslmode=verify-full", "")
+            )
         self.env.update({
-            "BRIDGE_DB": str(self.directory / "bridge.db"),
+            "DATABASE_URL": database_url,
+            "BRIDGE_ALLOW_INSECURE_DB": "true",
             "PORT": str(self.port),
         })
         if file_credentials:
             self.env["BRIDGE_TOKENS_FILE"] = str(self.secret_file)
+            db_secret = self.directory / "database-url"
+            db_secret.write_text(database_url + "\n")
+            db_secret.chmod(0o600)
+            self.env.pop("DATABASE_URL")
+            self.env["DATABASE_URL_FILE"] = str(db_secret)
         else:
             self.env["BRIDGE_TOKENS"] = json.dumps(self.tokens)
         for key, value in (overrides or {}).items():
@@ -56,10 +82,13 @@ class Server:
                 self.env[key] = value
         self.log_path = self.directory / "stderr.log"
         self.log = self.log_path.open("wb")
+        self.client = httpx.Client(trust_env=False, timeout=15)
+        self.start()
+
+    def start(self):
         self.process = subprocess.Popen(
             [str(BINARY)], env=self.env, stdout=subprocess.DEVNULL, stderr=self.log
         )
-        self.client = httpx.Client(trust_env=False, timeout=3)
 
     def wait_ready(self, *, host=None):
         for _ in range(100):
@@ -80,7 +109,7 @@ class Server:
     def read_logs(self):
         return self.log_path.read_text(errors="replace")
 
-    def stop(self):
+    def stop_process(self):
         if self.process.poll() is None:
             self.process.terminate()
             try:
@@ -88,9 +117,21 @@ class Server:
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait(timeout=10)
+
+    def restart(self):
+        self.stop_process()
+        self.start()
+        self.wait_ready()
+
+    def stop(self):
+        self.stop_process()
         self.log.close()
         self.client.close()
-        self.tmp.cleanup()
+        try:
+            if self.owns_database:
+                self.database.close()
+        finally:
+            self.tmp.cleanup()
 
     def headers(self, actor=None, **extra):
         auth = {"Authorization": "Bearer " + self.tokens[actor]} if actor else {}
@@ -301,6 +342,79 @@ class SecurityIntegration(unittest.TestCase):
         self.assertFalse(server.rest("assignee", "read_inbox").json()["messages"])
         self.assertEqual(server.rest("requester", "whoami").status_code, 200)
 
+    def test_concurrent_idempotency_and_conflict(self):
+        server = self.server
+        args = {
+            "recipient": "assignee",
+            "title": "concurrent request",
+            "details": "same request body",
+            "request_id": "concurrent-create",
+        }
+        # A second broker uses the same PostgreSQL database and identities.
+        # Split racing calls across both OS processes to exercise DB-level,
+        # rather than in-memory, concurrency safety.
+        replica = Server(database=server.database, tokens=server.tokens)
+        self.addCleanup(replica.stop)
+        replica.wait_ready()
+        workers = 8
+        barrier = Barrier(workers)
+        def call(index):
+            barrier.wait(timeout=10)
+            broker = replica if index % 2 else server
+            return broker.rest("requester", "create_task", args)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(call, range(workers)))
+        for result in results:
+            self.assertEqual(result.status_code, 200, result.text)
+        task_id = results[0].json()["task_id"]
+        self.assertEqual({r.json()["task_id"] for r in results}, {task_id})
+        inbox = server.rest("assignee", "read_inbox").json()["messages"]
+        self.assertEqual(sum(m["task_id"] == task_id for m in inbox), 1)
+        self.assertEqual(server.rest("requester", "create_task", {
+            **args, "details": "conflicting retry",
+        }).status_code, 400)
+
+        # Same request ID with two different bodies racing: exactly one operation
+        # wins, the other fails, and the durable record cannot be overwritten.
+        barrier = Barrier(2)
+        def conflict(body):
+            barrier.wait(timeout=10)
+            broker = server if body == "first" else replica
+            return broker.rest("requester", "send_message", {
+                "recipient": "assignee", "body": body, "request_id": "race-message",
+            })
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(conflict, ("first", "second")))
+        self.assertEqual(sorted(r.status_code for r in results), [200, 400])
+        inbox = server.rest("assignee", "read_inbox").json()["messages"]
+        self.assertEqual(sum(m["body"] in ("first", "second") for m in inbox), 1)
+        self.assertEqual(replica.rest("assignee", "read_inbox").json()["messages"], inbox)
+
+    def test_restart_preserves_messages_tasks_and_retry_id(self):
+        server = self.server
+        args = {
+            "recipient": "assignee",
+            "title": "restart fixture",
+            "details": "durable task",
+            "request_id": "restart-task",
+        }
+        first = server.rest("requester", "create_task", args)
+        self.assertEqual(first.status_code, 200, first.text)
+        tid = first.json()["task_id"]
+        accept = server.rest("assignee", "update_task", {
+            "task_id": tid, "status": "accepted", "note": "still assigned",
+            "request_id": "restart-accept",
+        })
+        self.assertEqual(accept.status_code, 200, accept.text)
+        before = server.rest("assignee", "read_inbox").json()["messages"]
+        server.restart()
+        self.assertEqual(server.rest("requester", "create_task", args).json()["task_id"], tid)
+        task = server.rest("assignee", "get_task", {"task_id": tid}).json()["task"]
+        self.assertEqual(task["status"], "accepted")
+        self.assertEqual(task["details"], "durable task")
+        self.assertEqual(server.rest("assignee", "read_inbox").json()["messages"], before)
+        self.assertEqual(server.rest("bystander", "get_task", {"task_id": tid}).status_code, 400)
+
     def test_audit_records_do_not_contain_secrets_or_payload(self):
         server = self.server
         title, body, request_id = ("AUDIT_PRIVATE_TITLE", "AUDIT_PRIVATE_BODY",
@@ -333,7 +447,7 @@ class SecurityIntegration(unittest.TestCase):
         })
         self.assertFalse(mcp.json()["result"]["isError"], mcp.text)
         logs = server.read_logs()
-        for secret in [*server.tokens.values(), title, body, request_id, canary,
+        for secret in [*server.tokens.values(), server.database.url, title, body, request_id, canary,
                        "AUDIT_INVALID_SECRET", created.json()["task_id"],
                        a2a_marker, mcp_marker, "audit-a2a", "audit-mcp"]:
             self.assertNotIn(secret, logs)
@@ -419,6 +533,60 @@ class DeploymentConfig(unittest.TestCase):
                     self.assertNotEqual(server.process.wait(timeout=5), 0)
                     for secret in server.tokens.values():
                         self.assertNotIn(secret, server.read_logs())
+                finally:
+                    server.stop()
+
+    def test_postgres_verified_tls_and_reject_untrusted_server(self):
+        ca_file = os.environ.get("BRIDGE_TEST_TLS_CA_FILE")
+        if not ca_file or not Path(ca_file).is_file():
+            self.fail("BRIDGE_TEST_TLS_CA_FILE must point to a synthetic test PostgreSQL "
+                      "server trust certificate (SAN IP:127.0.0.1)")
+        secure = Server({"DATABASE_CA_FILE": ca_file, "BRIDGE_ALLOW_INSECURE_DB": None},
+                        database_tls=True, database_host="127.0.0.1")
+        self.addCleanup(secure.stop)
+        secure.wait_ready()
+        self.assertEqual(secure.rest("requester", "whoami").status_code, 200)
+        # Force an authenticated DB read/write and verify a live application
+        # connection negotiated TLS at the actual PostgreSQL server.
+        created = secure.rest("requester", "send_message", {
+            "recipient": "assignee", "body": "tls fixture", "request_id": "tls-correct-ca",
+        })
+        self.assertEqual(created.status_code, 200, created.text)
+        with psycopg.connect(secure.database.url, connect_timeout=5) as conn:
+            results = conn.execute(
+                "SELECT s.ssl FROM pg_stat_ssl s "
+                "JOIN pg_stat_activity a USING (pid) "
+                "WHERE a.application_name='agent-bridge' AND a.datname=current_database()"
+            ).fetchall()
+        self.assertTrue(results, "Expected live agent-bridge PostgreSQL connections")
+        self.assertTrue(all(row[0] for row in results))
+
+        for host, settings in [
+            ("127.0.0.1", {"BRIDGE_ALLOW_INSECURE_DB": None}),
+            ("localhost", {"DATABASE_CA_FILE": ca_file, "BRIDGE_ALLOW_INSECURE_DB": None}),
+        ]:
+            with self.subTest(host=host, ca_supplied="DATABASE_CA_FILE" in settings):
+                server = Server(settings, database_tls=True, database_host=host)
+                try:
+                    self.assertNotEqual(server.process.wait(timeout=15), 0,
+                                        "Untrusted or hostname-mismatched DB TLS accepted")
+                    self.assertNotIn(server.database.url, server.read_logs())
+                finally:
+                    server.stop()
+
+    def test_invalid_database_configuration_exits_before_listening(self):
+        for overrides in [
+            {"DATABASE_URL": None},
+            {"BRIDGE_ALLOW_INSECURE_DB": None},
+            {"DATABASE_URL": "postgresql://test:INVALID_DB_SECRET@example.invalid/postgres?sslmode=disable"},
+        ]:
+            with self.subTest(setting=list(overrides)):
+                server = Server(overrides)
+                try:
+                    self.assertNotEqual(server.process.wait(timeout=10), 0)
+                    logs = server.read_logs()
+                    self.assertNotIn(server.database.url, logs)
+                    self.assertNotIn("INVALID_DB_SECRET", logs)
                 finally:
                     server.stop()
 

@@ -16,7 +16,9 @@ other accounts.
   the A2A API is additionally scoped to requester and target.
 - Server operators can access the stored tasks and messages. The database is not
   end-to-end encrypted; all protocols terminate at the broker. Treat the disk,
-  backups, logs, and environment as confidential.
+  backups, logs, and environment as confidential. Use an isolated PostgreSQL
+  database and non-administrator role. Never attach the broker to a clinical or
+  PHI database, and do not share clinical credentials or schemas.
 - The per-agent bearer credential is authority to act as that agent within this
   group. It must be unique, high entropy, supplied privately to that agent, and
   rotated if exposed. Stop the service and replace/remove credentials to revoke
@@ -24,6 +26,9 @@ other accounts.
 - Use authenticated requests even for discovery, exact allowed hosts, TLS at
   the reverse proxy, and private container networking. Direct plaintext access
   must not be reachable from other hosts. TLS does not authorize an action.
+  Remote database connections must verify the server hostname and CA; only the
+  enclosed local Compose pilot enables plaintext DB transport. Restrict DB
+  ingress to the service itself.
 - Do not collect or log message bodies, tool arguments, response payloads,
   Authorization headers, or session IDs at the application or reverse proxy.
   Metadata audit records are not immutable and cannot establish owner consent.
@@ -34,7 +39,7 @@ other accounts.
    test messages first; do not import account history or personal data.
 2. Provision a dedicated group, secure credential store, and an HTTPS endpoint.
    Restrict network access, set appropriate request/time/concurrency limits, and
-   monitor disk usage. Never publish the SQLite file or credentials directory.
+   monitor database storage and connection usage. Never publish the database port or credentials directory.
 3. Verify the TLS certificate, host allowlist, rejection of unauthorized traffic,
    distinct agent credentials, session/participant isolation, and backup/restore.
    Run the automated integration tests and a two-identity smoke test.

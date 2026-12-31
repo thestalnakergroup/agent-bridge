@@ -1,5 +1,6 @@
 mod a2a;
 mod broker;
+mod database;
 mod security;
 use anyhow::Result;
 use axum::{
@@ -24,7 +25,7 @@ use rmcp::{
 };
 use security::{Principal, Security, audit, authorize, tool_action};
 use serde_json::{Value, json};
-use std::{env, path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
 #[derive(Clone)]
 struct AgentServer {
@@ -74,7 +75,9 @@ fn load_tools() -> Result<Vec<Tool>> {
     Ok(tools)
 }
 fn public_error(e: &anyhow::Error) -> String {
-    if e.downcast_ref::<rusqlite::Error>().is_some() {
+    if e.downcast_ref::<postgres::Error>().is_some()
+        || e.downcast_ref::<database::DatabaseError>().is_some()
+    {
         "Database operation failed".into()
     } else {
         e.to_string()
@@ -166,13 +169,23 @@ async fn rest(
 #[tokio::main]
 async fn main() -> Result<()> {
     let security = Security::load()?;
-    let broker = Broker::new(
-        PathBuf::from(env::var("BRIDGE_DB").unwrap_or_else(|_| "bridge.sqlite3".into())),
-        security.agents(),
-    )?;
+    // Complete validation and database migration before accepting connections.
+    let tools = Arc::new(load_tools()?);
+    let agents = security.agents();
+    let broker = tokio::task::spawn_blocking(move || Broker::new(database::connect()?, agents))
+        .await
+        .map_err(|_| database::DatabaseError)??;
+    let listener = match tokio::net::TcpListener::bind(security.addr).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            tokio::task::spawn_blocking(move || drop(broker)).await?;
+            return Err(error.into());
+        }
+    };
+    let final_broker = broker.clone();
     let server = AgentServer {
         broker: broker.clone(),
-        tools: Arc::new(load_tools()?),
+        tools,
     };
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
@@ -196,11 +209,12 @@ async fn main() -> Result<()> {
         .with_state(broker)
         .layer(DefaultBodyLimit::max(65536))
         .layer(middleware::from_fn_with_state(security.clone(), authorize));
-    let listener = tokio::net::TcpListener::bind(security.addr).await?;
     eprintln!("Agent Bridge listening on {}", security.addr);
-    axum::serve(listener, app)
+    let result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown())
-        .await?;
+        .await;
+    tokio::task::spawn_blocking(move || drop(final_broker)).await?;
+    result?;
     Ok(())
 }
 
