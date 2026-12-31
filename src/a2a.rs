@@ -239,7 +239,9 @@ pub async fn rpc(
         Ok(Ok(result)) => json!({"jsonrpc":"2.0","id":id,"result":result}),
         Ok(Err(e)) => {
             let msg = e.to_string();
-            let (code, message) = if e.downcast_ref::<rusqlite::Error>().is_some() {
+            let (code, message) = if e.downcast_ref::<postgres::Error>().is_some()
+                || e.downcast_ref::<crate::database::DatabaseError>().is_some()
+            {
                 (-32603, "Database operation failed")
             } else {
                 match msg.as_str() {

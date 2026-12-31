@@ -2,25 +2,33 @@ import asyncio, json, os, secrets, socket, subprocess, tempfile, time, unittest
 import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from postgres_fixture import TestDatabase
 
 class Integration(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp=tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tmp.cleanup)
+        cls.database=TestDatabase()
+        cls.addClassCleanup(cls.database.close)
         cls.tokens={a:secrets.token_urlsafe(36) for a in ("agent_a","agent_b","unrelated")}
         with socket.socket() as s:
             s.bind(("127.0.0.1",0)); port=s.getsockname()[1]
         cls.base=f"http://127.0.0.1:{port}"
-        cls.process=subprocess.Popen(["target/debug/agent-bridge"],env={**os.environ,"BRIDGE_DB":cls.tmp.name+"/test.db","BRIDGE_TOKENS":json.dumps(cls.tokens),"PORT":str(port)},stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+        env={k:v for k,v in os.environ.items() if k not in {"DATABASE_URL","DATABASE_URL_FILE","BRIDGE_TOKENS_FILE","BRIDGE_DB","BRIDGE_STORAGE_ADAPTER", "DATABASE_CA_FILE","DB_POOL_SIZE","BRIDGE_BIND_ADDR","BRIDGE_ALLOWED_HOSTS","BRIDGE_PUBLIC_URL","BRIDGE_ALLOW_INSECURE_LOCAL_HTTP"}}
+        cls.process=subprocess.Popen(["target/debug/agent-bridge"],env={**env,"DATABASE_URL":cls.database.url,"BRIDGE_ALLOW_INSECURE_DB":"true","BRIDGE_TOKENS":json.dumps(cls.tokens),"PORT":str(port)},stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+        cls.addClassCleanup(cls.stop)
         for _ in range(100):
+            if cls.process.poll() is not None: raise RuntimeError("Server exited during startup")
             try:
                 if httpx.post(cls.base+"/api/v1/whoami",json={},trust_env=False).status_code==401: break
             except httpx.TransportError: time.sleep(.1)
         else: raise RuntimeError("Server did not start")
     @classmethod
-    def tearDownClass(cls):
-        cls.process.terminate(); cls.process.wait(timeout=10)
-        cls.process.stderr.close(); cls.tmp.cleanup()
+    def stop(cls):
+        if cls.process.poll() is None:
+            cls.process.terminate(); cls.process.wait(timeout=10)
+        cls.process.stderr.close()
     def rest(self,agent,tool,**args):
         return httpx.post(self.base+"/api/v1/"+tool,json=args,trust_env=False,headers={"Authorization":"Bearer "+self.tokens[agent]})
     def test_roundtrip(self):

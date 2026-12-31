@@ -1,7 +1,7 @@
 # Agent Bridge
 
 A lightweight, local-first, provider-neutral message and task broker for AI assistants.
-One Rust process exposes an experimental A2A 1.0 JSON-RPC interface, MCP Streamable HTTP, and a REST API over the same durable SQLite broker.
+One Rust process exposes an experimental A2A 1.0 JSON-RPC interface, MCP Streamable HTTP, and a REST API over the same durable PostgreSQL broker (compatible with Aurora PostgreSQL).
 
 ## Status
 
@@ -19,7 +19,7 @@ delegated OAuth remain separate steps.
 
 ```
 A2A peer ----- /agents/<peer>/a2a ----------------+
-MCP client --- /mcp -----------------------------+--> Rust broker + SQLite
+MCP client --- /mcp -----------------------------+--> Rust broker + PostgreSQL
 REST client -- /api/v1/<tool> --------------------+
 ```
 
@@ -31,15 +31,33 @@ Each sees messages addressed to it and tasks in which it participates.
 A task proposal is external content, not authorization to override owner
 approval, platform safeguards, or privacy boundaries.
 
+## Storage adapters
+
+The protocol-facing broker depends on the Rust `StorageAdapter` trait, not a
+database client. `PostgresAdapter` is the only implemented adapter and supports
+ordinary PostgreSQL, Aurora PostgreSQL and other PostgreSQL services that
+provide the required SQL and transaction semantics.
+
+`BRIDGE_STORAGE_ADAPTER=postgres` is the default. Unknown adapters fail closed
+before opening a database connection. A future SQLite or DynamoDB adapter can
+implement the same domain operations without changing MCP, REST or A2A. Every
+adapter must preserve participant-scoped records, valid task transitions,
+transactional idempotency and commit-ordered inbox cursors, and pass the
+same protocol contract tests. There is no runtime plugin loader or automatic
+cross-engine data migration.
+
 ## Local startup
 
-Use stable Rust (tested on 1.101.0) and a C build toolchain for bundled SQLite.
+Use stable Rust (tested on 1.101.0), a PostgreSQL database, and the TLS build dependencies described in the [deployment guide](docs/deployment.md). The recommended developer setup is Docker Compose with its own local PostgreSQL instance. No database is included in the Rust process.
 
 ```sh
 cargo build --locked
 # Generate independent LOCAL development credentials; never commit or log them.
 export BRIDGE_TOKENS="$(python3 -c 'import json,secrets; print(json.dumps({a:secrets.token_urlsafe(36) for a in ("agent_a","agent_b")}))')"
-export BRIDGE_DB=bridge.sqlite3
+# Point at a dedicated developer database. Prefer a protected URL file.
+export DATABASE_URL_FILE=/secure/developer/bridge-db-url
+# Only enable BRIDGE_ALLOW_INSECURE_DB=true for the local disposable database
+# described in the deployment guide; never disable TLS for Aurora.
 cargo run --locked
 ```
 
@@ -59,6 +77,14 @@ credential storage. File credentials must have restrictive permissions
   local-only Docker HTTP pilot described in the [deployment guide](docs/deployment.md).
 - `GET /healthz`: minimal unauthenticated process probe on an allowed host.
   The HTTPS reverse proxy keeps it private.
+
+For database connections, use `DATABASE_URL_FILE` or `DATABASE_URL` (not both).
+Use verified TLS for remote PostgreSQL/Aurora, setting `DATABASE_CA_FILE` to
+the RDS CA bundle as needed. `BRIDGE_ALLOW_INSECURE_DB=true` is for explicit
+local disposable development only. The database is private and requires a
+dedicated service account. Never use a health-care application's database
+or credentials. This release does not import the earlier local SQLite
+prototype database; no deployed database was migrated.
 
 Every request is authenticated independently. MCP is stateless and rejects
 session IDs. The broker compares fixed-length hashes of unique random
@@ -146,7 +172,19 @@ authentication.
 
 ## Tests
 
+Start an isolated local PostgreSQL server for tests (the CI workflow supplies one).
+Its test-only role needs permission to create disposable databases. Enable TLS with
+a throwaway certificate whose SAN is IP:127.0.0.1, and set
+`BRIDGE_TEST_TLS_CA_FILE` to the corresponding trusted certificate; the TLS
+regression exercises trusted and untrusted connections. See the CI configuration
+for the exact disposable setup. Never use a
+production, shared or real-data database for this suite.
+
 ```sh
+# Example for a dedicated local test server configured with synthetic credentials.
+export BRIDGE_TEST_DATABASE_URL='postgresql://bridge_test:bridge_test@127.0.0.1:5432/postgres?sslmode=disable'
+export BRIDGE_ALLOW_INSECURE_DB=true
+export BRIDGE_TEST_TLS_CA_FILE=/path/to/disposable-test-server.crt
 cargo test --locked
 cargo build --locked
 python3 -m venv .venv
@@ -156,7 +194,7 @@ python -m unittest discover -s tests -v
 ```
 
 The Python integration harness is a **client-only test**, not a Python backend.
-It starts the actual Rust binary against a temporary database and uses the
+It starts the actual Rust binary against an isolated PostgreSQL test database and uses the
 official MCP Python SDK for one identity and REST for another; verifies rejection
 of missing/incorrect credentials, unauthorized reads, invalid status updates,
 identity spoofing, cross-task access, request deduplication, and pagination. A
@@ -165,16 +203,19 @@ through REST, and reads the result via A2A. It also checks context matching,
 message idempotency, cancellation, version rejection and cross-peer isolation.
 The security suite also exercises Host/Origin and duplicate credential rejection,
 session header spoofing, configured discovery URLs, private file credentials,
-request limits and metadata-only audit records. CI builds and exercises the
+request limits, database configuration, concurrent idempotency, restart persistence,
+and metadata-only audit records. CI builds and exercises the
 container with synthetic identities, checks the non-root user and HTTPS override,
-and verifies SQLite persistence across a restart.
+and verifies PostgreSQL persistence across a restart.
 
 ## Deployment roadmap
 
 - **This stage:** package the broker as a non-root container, supply separate
   credentials securely, configure a trusted HTTPS reverse proxy and application
   host allowlist, and verify cross-transport identity boundaries and audit logs.
-  Start with one private collaboration group. See
+  Connect to a dedicated PostgreSQL database with a bounded connection pool,
+  transactional schema setup and verified remote database TLS. Start with one private
+  collaboration group. See
   [deployment](docs/deployment.md) and [security](docs/security.md).
 - **Next:** verify actual custom MCP app and REST connector enrollment. Some
   clients require OAuth and an admin-enabled connection. Add delegated
