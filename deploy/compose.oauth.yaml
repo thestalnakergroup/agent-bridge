@@ -5,7 +5,7 @@ services:
   bridge:
     environment:
       BRIDGE_AUTH_MODE: oauth
-      BRIDGE_TOKENS_FILE: !reset null
+      BRIDGE_TOKENS_FILE: ""   # Explicitly cleared; Compose can retain a reset environment key
       BRIDGE_OAUTH_ISSUER: ${BRIDGE_OAUTH_ISSUER:?Set the approved HTTPS issuer URL}
       BRIDGE_OAUTH_JWKS_FILE: /run/secrets/oauth_jwks
       BRIDGE_OAUTH_SUBJECTS_FILE: /run/secrets/oauth_subjects

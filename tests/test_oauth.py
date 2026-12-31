@@ -391,6 +391,13 @@ class OAuthDeploymentConfig(OAuthFixture):
                 finally:
                     server.stop_process()
 
+    def test_oauth_only_accepts_explicitly_cleared_legacy_variables(self):
+        server = self.make_server(BRIDGE_TOKENS_FILE="", BRIDGE_TOKENS="")
+        server.wait_ready(host=PUBLIC_HOST)
+        self.assertEqual(self.rest(server, self.token()).status_code, 200)
+        rejected = self.rest(server, "a" * 48)
+        self.assertEqual(rejected.status_code, 401)
+
     def test_explicit_mixed_mode_preserves_distinct_identities(self):
         fixed_file = Path(self.oauth_files.name) / "fixed-tokens.json"
         fixed_token = secrets.token_urlsafe(36)
