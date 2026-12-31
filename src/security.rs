@@ -1,4 +1,5 @@
 use crate::oauth::{OAuth, OAuthResult, UniqueStringMap, read_config_file};
+use crate::observability::RequestAudit;
 use anyhow::{Result, bail, ensure};
 use axum::{
     Json,
@@ -14,7 +15,6 @@ use std::{
     env,
     net::{IpAddr, SocketAddr},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
@@ -346,21 +346,6 @@ impl Security {
     }
 }
 
-pub fn audit(
-    agent: Option<&str>,
-    transport: &'static str,
-    action: &'static str,
-    outcome: &'static str,
-) {
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    eprintln!(
-        "{}",
-        json!({"timestamp": timestamp,"event":"request","agent":agent,"transport":transport,"action":action,"outcome":outcome})
-    );
-}
 pub fn tool_action(name: &str) -> &'static str {
     match name {
         "whoami" => "whoami",
@@ -384,8 +369,20 @@ pub async fn authorize(State(security): State<Security>, mut req: Request, next:
         path if path.starts_with("/agents/") => "a2a",
         _ => "unknown",
     };
+    let audit = RequestAudit::new(transport);
+    req.extensions_mut().insert(audit.clone());
+    let response = authorize_inner(security, req, next, transport, &audit).await;
+    audit.finish(response).await
+}
+async fn authorize_inner(
+    security: Security,
+    mut req: Request,
+    next: Next,
+    transport: &'static str,
+    audit: &RequestAudit,
+) -> Response {
     let denied = |status: StatusCode, action, message| {
-        audit(None, transport, action, "rejected");
+        audit.reject(action, action);
         (status, Json(json!({"error":message}))).into_response()
     };
     if req.headers().contains_key(header::ORIGIN) {
@@ -402,6 +399,7 @@ pub async fn authorize(State(security): State<Security>, mut req: Request, next:
             return denied(StatusCode::NOT_FOUND, "discovery", "OAuth is disabled");
         };
         if req.method() != axum::http::Method::GET {
+            audit.reject("discovery", "method_not_allowed");
             return (
                 StatusCode::METHOD_NOT_ALLOWED,
                 [(header::ALLOW, "GET")],
@@ -409,12 +407,13 @@ pub async fn authorize(State(security): State<Security>, mut req: Request, next:
             )
                 .into_response();
         }
+        audit.operation("discovery", None, None);
         return Json(oauth.metadata()).into_response();
     }
     // Bound verification (including RSA signatures) as part of the request
     // concurrency limit before processing untrusted JWTs.
     let Ok(_permit) = security.concurrency.clone().try_acquire_owned() else {
-        audit(None, transport, "limit", "rejected");
+        audit.reject("limit", "concurrency_limit");
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             [(header::RETRY_AFTER, "1")],
@@ -425,7 +424,7 @@ pub async fn authorize(State(security): State<Security>, mut req: Request, next:
     let agent = match security.authenticate(req.headers()) {
         OAuthResult::Authenticated(agent) => agent,
         OAuthResult::Invalid => {
-            audit(None, transport, "authenticate", "rejected");
+            audit.reject("authenticate", "invalid_token");
             let error = req
                 .headers()
                 .contains_key(header::AUTHORIZATION)
@@ -437,8 +436,9 @@ pub async fn authorize(State(security): State<Security>, mut req: Request, next:
             )
                 .into_response();
         }
-        OAuthResult::InsufficientScope => {
-            audit(None, transport, "authenticate", "rejected");
+        OAuthResult::InsufficientScope(agent) => {
+            audit.authenticated(&agent);
+            audit.reject("authenticate", "insufficient_scope");
             return (
                 StatusCode::FORBIDDEN,
                 [(
@@ -450,8 +450,9 @@ pub async fn authorize(State(security): State<Security>, mut req: Request, next:
                 .into_response();
         }
     };
+    audit.authenticated(&agent);
     if transport == "mcp" && req.headers().contains_key("mcp-session-id") {
-        audit(Some(&agent), transport, "session", "rejected");
+        audit.reject("session", "invalid_session");
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error":"MCP is stateless; session IDs are not accepted"})),
@@ -460,17 +461,5 @@ pub async fn authorize(State(security): State<Security>, mut req: Request, next:
     }
     req.extensions_mut().insert(Principal(agent.clone()));
     req.extensions_mut().insert(security.public_origin.clone());
-    let response = next.run(req).await;
-    // Handler-level audit records application outcomes, including RPC errors on HTTP 200.
-    audit(
-        Some(&agent),
-        transport,
-        "http",
-        if response.status().is_success() {
-            "ok"
-        } else {
-            "error"
-        },
-    );
-    response
+    next.run(req).await
 }

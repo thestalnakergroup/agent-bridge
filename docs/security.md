@@ -44,7 +44,9 @@ other accounts.
   ingress to the service itself.
 - Do not collect or log message bodies, tool arguments, response payloads,
   Authorization headers, or session IDs at the application or reverse proxy.
-  Metadata audit records are not immutable and cannot establish owner consent.
+  Log access is privileged: enrolled aliases and hashed task correlations remain
+  sensitive. See [structured observability](observability.md). Metadata audit
+  records are not immutable and cannot establish owner consent.
 
 ## Before connecting actual assistants
 

@@ -89,7 +89,9 @@ prototype database; no deployed database was migrated.
 
 Every request is authenticated independently. MCP is stateless and rejects
 session IDs. The broker compares fixed-length hashes of unique random
-tokens and emits metadata-only audit records (no payload or token logging).
+tokens and emits correlated metadata-only JSON logs (no payload or token
+logging). See [structured observability](docs/observability.md) for request
+IDs, application outcomes, latency, task observations and CloudWatch queries.
 The local token model is for developer and explicitly provisioned private clients;
 do not expose the backend directly or place any private data in the repository.
 
