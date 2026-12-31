@@ -35,7 +35,7 @@ Example values below are placeholders, not a live endpoint or credentials:
 BRIDGE_AUTH_MODE=oauth
 BRIDGE_PUBLIC_URL=https://bridge.example.com
 BRIDGE_ALLOWED_HOSTS=bridge.example.com
-BRIDGE_OAUTH_ISSUER=https://issuer.example.com/
+BRIDGE_OAUTH_ISSUER=https://issuer.example.com/realms/agent-bridge
 BRIDGE_OAUTH_JWKS_FILE=/run/secrets/issuer-jwks.json
 BRIDGE_OAUTH_SUBJECTS_FILE=/run/secrets/bridge-subjects.json
 ```
@@ -100,7 +100,7 @@ readable by the container's non-root user; the subject mapping remains 0600 or
 
 ```sh
 export BRIDGE_PUBLIC_HOST=bridge.example.com
-export BRIDGE_OAUTH_ISSUER=https://issuer.example.com/
+export BRIDGE_OAUTH_ISSUER=https://issuer.example.com/realms/agent-bridge
 export BRIDGE_OAUTH_JWKS_FILE=/path/to/trusted/issuer-jwks.json
 export BRIDGE_OAUTH_SUBJECTS_FILE=/path/to/approved/bridge-subjects.json
 docker compose -f compose.yaml -f deploy/compose.https.yaml \
@@ -147,46 +147,98 @@ Use an isolated identity tenant and avoid custom login/token issuance. Configure
   JWT validation is offline, so issuer revocation alone may not invalidate an
   already valid access token before expiry.
 
-**Initial candidate: Auth0**, subject to approval and actual tests. Its official
-guide describes resource-bound MCP tokens and RFC 9068 support. Configure the
-Resource Parameter Compatibility Profile and issuer identification for auth
-responses. Create a dedicated API with the exact Bridge resource identifier,
-an RS256 RFC 9068 token profile (e.g. `rfc9068_profile_authz`), the single
-Bridge access scope, and access policies limiting eligible users and clients.
-Set access-token lifetime explicitly. Prefer manually reviewed/predefined client
-registration for this small pilot or approved CIMD where the tenant supports
-the exact ChatGPT metadata URL and callback. Enable offline access and the
-refresh grant only if needed; request `offline_access` through the host, not
-through Bridge. Avoid extra scopes/audiences not needed for the pilot.
-Inspect the actual token: when the issuer returns multiple audiences (for example
-including UserInfo), the token must contain the exact Bridge API audience. No
-wildcard, substring or alternate hostname is accepted.
+### Preferred issuer: Keycloak, dedicated realm
 
-Official provider references:
-[Auth0 MCP protection](https://auth0.com/ai/docs/mcp/quickstart/mcp-sdk),
-[Auth0 RFC 9068 profile](https://support.auth0.com/center/s/article/receive-the-client-id-claim-instead-of-the-azp-claim-in-an-auth0-access-token),
-[Auth0 CIMD registration](https://auth0.com/blog/registering-mcp-clients-with-cimd-in-auth0/),
-[Auth0 authorization code and refresh](https://auth0.com/docs/get-started/authentication-and-authorization-flow/authorization-code-flow/call-your-api-using-the-authorization-code-flow).
+If an organization already operates Keycloak, use a dedicated realm rather than
+adding another identity service. The following plan uses **Keycloak 26.3.x as a lab compatibility baseline** and is intended only for an isolated synthetic rehearsal first.
+Do not modify or upgrade the production identity service, existing realms,
+production applications or their credentials as part of this rehearsal.
 
-**Alternatives are not certified for the current verifier.** Keycloak documents
-MCP resource indicators and client registration
-([official MCP integration](https://www.keycloak.org/securing-apps/mcp-authz-server));
-verify its emitted access-token type/scope/claims and available registration mode
-before adopting it. Amazon Cognito documents resource binding, OAuth grants,
-[DCR](https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-user-pools-dynamic-client-registration.html)
-and [public-client CIMD](https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-user-pools-client-id-metadata.html),
-but its custom scope naming, access-token profile and refresh behavior differ:
-[resource servers](https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-user-pools-define-resource-servers.html),
-[access tokens](https://docs.aws.amazon.com/cognito/latest/developerguide/amazon-cognito-user-pools-using-the-access-token.html),
-[token endpoint](https://docs.aws.amazon.com/cognito/latest/developerguide/token-endpoint.html).
-Do not assume a standard Cognito/Keycloak token works or bypass validation to
-make it work. A separately implemented and tested provider profile may be needed.
+**Version gate:** Keycloak 26.2 introduced the configurable RFC 9068 access-token
+header type. The 26.3 series documents custom audience mappers, OAuth client
+scopes, and PKCE; however its 26.4 release notes explicitly state that RFC 8707
+resource indicators were still not implemented. Current 26.8 documentation
+describes resource indicators and CIMD as experimental. Therefore a 26.3.x deployment is a
+candidate for Bridge's strict JWT verification with a pre-registered,
+resource-specific client, **not a confirmed implementation of the current
+MCP OAuth resource-indicator flow**. A hardcoded audience mapper is not RFC 8707
+support. Do not claim current standards compliance, enable experimental
+features or change the pinned version to work around this gate. The actual host
+could refuse enrollment, and an issuer upgrade would require a separate
+security review and explicit approval.
+
+For a disposable realm named `agent-bridge`, use the following configuration
+in the Keycloak administrator console after local rehearsal is approved:
+
+1. Create an isolated realm with user registration disabled. Create synthetic
+   test subjects individually and require normal secure login. Do not import
+   existing users, connect another identity federation or use real participant
+   accounts. Use the dedicated realm's exact discovery issuer,
+   e.g. `https://issuer.example.com/realms/agent-bridge`, not the server root.
+2. Under **Client scopes**, create an OpenID Connect scope named
+   `bridge:access`, enable inclusion in the token's scope claim, and use the
+   Audience protocol mapper. Set the custom audience to
+   `https://bridge.example.com/mcp` (the exact deployment resource URL); add
+   it to access tokens only, not ID tokens. Restrict this scope with a
+   dedicated pilot role and grant that role only to approved test subjects.
+   Keep full-scope access disabled. Do not attach this scope to unrelated
+   clients or make it a realm-wide default.
+3. Create one pre-registered OIDC client per approved host. Enable Standard
+   flow (authorization code), configure client authentication according to the
+   host's supported method, and enter each host's exact redirect URI as shown
+   by its trusted setup UI. Disable implicit flow, direct access grants,
+   service accounts and other unnecessary grants. In advanced settings,
+   enforce PKCE S256. Do not permit wildcard redirects or broad registration.
+   Link `bridge:access` as an optional client scope; the host must request it
+   and the user must be eligible to receive it.
+4. In **Clients → Advanced → Fine grain OpenID Connect configuration**, enable
+   the RFC 9068 access-token header setting (`at+jwt`). Use an active RSA
+   realm signing key of at least 2048 bits and configure the access-token
+   signature algorithm as RS256. Set the client/realm access-token lifespan
+   to 300 seconds for initial tests, never exceeding 3600 seconds. Keep
+   normal full JWT access tokens rather than lightweight access tokens.
+   This is a header-type option, not evidence that every RFC 9068 requirement
+   or MCP OAuth requirement is satisfied.
+5. Use the client's scope-evaluation view to check the expected claims,
+   then perform an actual synthetic OAuth code+PKCE flow. Verify the real
+   access-token header and claims (not the ID token), stable `sub`, valid
+   timestamps, `bridge:access`, exact issuer and exact canonical audience.
+   If the audience includes Keycloak's unrelated account-management service,
+   remove unnecessary role/audience mappers where practical. Bridge permits
+   an array of up to eight audiences containing the exact canonical resource.
+   The preflight must also check whether the pinned issuer rejects unsupported
+   resource indicators or silently ignores them. Either result means RFC 8707
+   support has not been demonstrated.
+6. If the approved client needs long-lived access, verify authorization-code
+   refresh, session expiry, rotation and disconnect behavior; grant
+   `offline_access` only if necessary and separately approved. Limit session
+   lifetime and revoke stale grants. Record the actual subject identifiers
+   using approved secure administration and map them to Bridge agent names.
+   Do not paste token contents into prompts or reports.
+
+See [connector preflight](connector-preflight.md) for safe, non-secret-bearing
+commands and the distinct offline and live acceptance gates.
+
+Primary references:
+[Keycloak 26.2 release (access-token type)](https://www.keycloak.org/2025/04/keycloak-2620-released),
+[26.3-series administration guide (scopes, audience mapper, PKCE)](https://www.keycloak.org/docs/26.3.5/server_admin/index.html),
+[OIDC discovery and flows](https://www.keycloak.org/securing-apps/oidc-layers),
+[Keycloak release notes (MCP/resource-indicator limitations)](https://www.keycloak.org/docs/latest/release_notes/index),
+[Keycloak current MCP configuration](https://www.keycloak.org/securing-apps/mcp-authz-server),
+[Keycloak 26.8 agent delegation feature maturity](https://www.keycloak.org/2026/12/keycloak-as-authorization-server-for-multi-hop-delegation).
+
+An alternative issuer can be evaluated separately if the pinned Keycloak release
+cannot satisfy a host. Do not weaken Bridge's JWT verifier or quietly switch to
+bearer auth to make OAuth enrollment appear to pass.
 
 ## 3. Connect ChatGPT privately
 
 1. The authorized workspace owner/admin opens **Plugins** on ChatGPT web,
    selects the add-custom-MCP-server control, and reviews the risk warning.
-   Follow the actual current workspace creation/publishing policy.
+   Follow the actual current workspace creation/publishing policy. Investigate
+   a supported predefined-client path in the disposable Keycloak lab first;
+   stop if the host requires unavailable resource-indicator or registration
+   features.
 2. Use the deployed, verified HTTPS MCP URL
    `https://bridge.example.com/mcp` (placeholder). Select OAuth and follow the
    host's displayed authorization/client-registration mode. For a predefined
