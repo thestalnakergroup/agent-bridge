@@ -214,6 +214,41 @@ impl ManagedVerifier {
                 && Url::parse(resource).is_ok_and(|u| u.path().ends_with("/mcp")),
             "synthetic lab issuer and resource required"
         );
+        Self::new_verified_configuration(issuer, resource, clients, jwks)
+    }
+
+    /// Only the separate disposable real-provider lab may use this. The
+    /// pinned public JWKS is supplied out of band; no network discovery.
+    pub(crate) fn new_disposable_provider(
+        issuer: &str,
+        resource: &str,
+        clients: &[String],
+        jwks: &[u8],
+    ) -> Result<Self> {
+        ensure!(
+            Url::parse(issuer).is_ok_and(|u| {
+                u.scheme() == "https"
+                    && u.host_str() == Some("127.0.0.1")
+                    && u.port().is_some_and(|p| p >= 1024)
+                    && u.path() == "/realms/agent-bridge-provider-probe"
+                    && u.username().is_empty()
+                    && u.password().is_none()
+                    && u.query().is_none()
+                    && u.fragment().is_none()
+                    && u.as_str() == issuer
+            }) && resource == "https://bridge.example.invalid/mcp"
+                && clients == ["managed-probe-host"],
+            "disposable real provider required"
+        );
+        Self::new_verified_configuration(issuer, resource, clients, jwks)
+    }
+
+    fn new_verified_configuration(
+        issuer: &str,
+        resource: &str,
+        clients: &[String],
+        jwks: &[u8],
+    ) -> Result<Self> {
         ensure!(
             (1..=32).contains(&clients.len()) && clients.iter().all(|c| valid_client(c)),
             "invalid lab clients"

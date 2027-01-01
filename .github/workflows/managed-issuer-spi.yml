@@ -6,6 +6,10 @@ on:
       - 'lab/keycloak-issuer/**'
       - 'lab/issuer_probe.rs'
       - 'deploy/probe_keycloak_issuer.py'
+      - 'deploy/probe_managed_mcp.py'
+      - 'src/managed_lab.rs'
+      - 'src/managed_auth.rs'
+      - 'src/managed_lab/**'
       - 'deploy/probe_keycloak_sessions.py'
       - '.github/workflows/managed-issuer-spi.yml'
 permissions:
@@ -57,8 +61,8 @@ jobs:
       - name: Compile pinned Keycloak provider and Rust fixture
         run: |
           mvn -B -f lab/keycloak-issuer/pom.xml package
-          cargo build --locked --features managed-lab --bin agent-bridge-issuer-probe
+          cargo build --locked --features managed-lab --bin agent-bridge-issuer-probe --bin agent-bridge-managed-lab
       - name: Actual provider OAuth, binding and refresh test
         run: |
-          python3 deploy/probe_keycloak_issuer.py --confirm-disposable
-          python3 deploy/probe_keycloak_issuer.py --confirm-disposable --one-step
+          python3 deploy/probe_keycloak_issuer.py --confirm-disposable --mcp
+          python3 deploy/probe_keycloak_issuer.py --confirm-disposable --one-step --mcp

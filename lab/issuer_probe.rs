@@ -137,6 +137,12 @@ fn run() -> Result<Value> {
                 let con = create_connection(&mut db, &w.workspace_id, owner, &host, label)?;
                 options.push(json!({"workspace":w.workspace_id,"connection":con.connection_id}));
             }
+            let first_workspace = options[0]["workspace"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("fixture unavailable"))?
+                .to_owned();
+            let peer = create_connection(&mut db, &first_workspace, owner, &host, "peer")?;
+            options.push(json!({"workspace":first_workspace,"connection":peer.connection_id}));
             Ok(json!(options))
         }
         "lookup" => {

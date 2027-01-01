@@ -168,7 +168,7 @@ def consent(lab,browser,local,token,keys,issuer,auth,selected):
           "consent replay accepted")
     return posted.json()
 
-def run(one_step=False):
+def run(one_step=False, mcp_enabled=False):
     jar=ROOT/"lab/keycloak-issuer/target/bridge-issuer-probe-0.1.0.jar"
     check(jar.is_file(),"compiled pinned Keycloak mapper required")
     port=free_port()
@@ -224,12 +224,23 @@ def run(one_step=False):
                 exchange=provider_url(doc["token_endpoint"],origin)
                 keys=a.get(provider_url(doc["jwks_uri"],origin)).json()
                 if one_step:
-                    run_one_step(lab,a,b,origin,auth,exchange,password,keys,issuer,tls)
+                    if mcp_enabled:
+                        from probe_managed_mcp import managed_mcp
+                        with managed_mcp(lab,path,issuer,keys) as mcp:
+                            run_one_step(lab,a,b,origin,auth,exchange,password,keys,issuer,tls,mcp)
+                    else:
+                        run_one_step(lab,a,b,origin,auth,exchange,password,keys,issuer,tls)
                     return
                 first=browser_code(a,origin,auth,password,require_consent=True)
                 ta=code_exchange(a,exchange,first)
                 context_a,_=verify_access(ta["access_token"],keys,issuer)
                 check(context_a["subject"]==subject and not claims(ta["access_token"]),"initial token not enrollment-only")
+                if mcp_enabled:
+                    from probe_managed_mcp import managed_mcp
+                    with managed_mcp(lab,path,issuer,keys) as mcp:
+                        mcp.initialize(ta["access_token"],denied=True)
+                        mcp.initialize(None,denied=True)
+                        print("Actual provider enrollment-only and absent tokens denied MCP handshake",flush=True)
                 try: lab.call("read",context_a)
                 except ProbeFailure: pass
                 else: raise ProbeFailure("enrollment token authorized managed data")
@@ -267,7 +278,7 @@ def run(one_step=False):
         server.shutdown();server.server_close();thread.join()
         lab.call("drop",lab.context)
 
-def run_one_step(lab,a,b,origin,auth,exchange,password,keys,issuer,tls):
+def run_one_step(lab,a,b,origin,auth,exchange,password,keys,issuer,tls,mcp=None):
     # One explicit provider-owned form, then real code exchange already has
     # signed Bridge selectors. No enrollment token or host-side consent step.
     first=browser_code(a,origin,auth,password,require_consent=True,
@@ -289,6 +300,17 @@ def run_one_step(lab,a,b,origin,auth,exchange,password,keys,issuer,tls):
     check(grant_b and grant_b["connection_id"]==lab.options[1]["connection"],"second selection wrong")
     verify_bound(tb["access_token"],keys,issuer,context_b,grant_b)
     rb=refresh(b,exchange,tb);verify_bound(rb["access_token"],keys,issuer,context_b,grant_b)
+    if mcp is not None:
+        from probe_managed_mcp import exchange_tasks
+        with httpx.Client(verify=tls,trust_env=False,follow_redirects=False,timeout=15) as peer:
+            pa=browser_code(peer,origin,auth,password,bridge_choice=lab.options[2]["connection"],require_bridge_consent=True)
+            pt=code_exchange(peer,exchange,pa)
+            pc,_=verify_access(pt["access_token"],keys,issuer)
+            pg=lab.call("lookup",pc,challenge=pa["challenge"])
+            verify_bound(pt["access_token"],keys,issuer,pc,pg)
+            exchange_tasks(mcp,ta["access_token"],pt["access_token"],tb["access_token"],
+                           grant_a["connection_id"],pg["connection_id"],grant_b["connection_id"])
+            check(mcp.call(ra["access_token"],"whoami")["connection_id"]==grant_a["connection_id"],"refresh MCP identity changed")
     check(lab.call("lookup",context_a,challenge=first["challenge"])==grant_a,"code-specific valid binding denied")
     try: lab.call("lookup",context_b,challenge=first["challenge"])
     except ProbeFailure: pass
@@ -342,6 +364,11 @@ def run_one_step(lab,a,b,origin,auth,exchange,password,keys,issuer,tls):
         code_exchange(negative,exchange,bad,verifier=b64(secrets.token_bytes(48)),expect_success=False)
     lab.call("revoke",context_a,workspace=lab.options[0]["workspace"],grant=grant_a["grant_id"])
     check(refresh(a,exchange,old,allow_denied=True) is None,"revoked token refreshed")
+    if mcp is not None:
+        mcp.initialize(old["access_token"],denied=True)
+        mcp.call(old["access_token"],"whoami",denied=True)
+        check(mcp.call(rb["access_token"],"whoami")["connection_id"]==grant_b["connection_id"],"unrelated MCP peer revoked")
+        print("Already issued revoked token denied MCP initialize/tool; unrelated MCP grant retained",flush=True)
     try: lab.call("read",context_a,selected=grant_a["connection_id"],grant=grant_a["grant_id"])
     except ProbeFailure: pass
     else: raise ProbeFailure("revoked grant accessible")
@@ -353,7 +380,8 @@ if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--confirm-disposable",action="store_true",required=True)
     parser.add_argument("--one-step",action="store_true")
+    parser.add_argument("--mcp",action="store_true")
     args=parser.parse_args()
-    try: run(args.one_step)
+    try: run(args.one_step,args.mcp)
     except ProbeFailure as e: raise SystemExit("ISSUER PROBE BLOCKED: "+str(e)) from None
     except Exception as e: raise SystemExit("ISSUER PROBE BLOCKED: "+type(e).__name__) from None

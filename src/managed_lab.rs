@@ -22,11 +22,14 @@ use serde_json::{Value, json};
 use std::{env, fs::File, io::Read, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 
+mod mcp;
+
 pub struct LabConfig {
     verifier: ManagedVerifier,
     database: Config,
     port: u16,
     ui: Option<crate::managed_ui::UiConfig>,
+    mcp_enabled: bool,
 }
 
 fn setting(name: &str) -> Result<String> {
@@ -57,9 +60,14 @@ fn read_jwks(path: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn database_config(raw: &str) -> Result<Config> {
+fn database_config(raw: &str, provider_probe: bool) -> Result<Config> {
     let url = Url::parse(raw).map_err(|_| anyhow!("disposable lab database required"))?;
-    let db = url.path().strip_prefix("/managed_lab_").unwrap_or("");
+    let prefix = if provider_probe {
+        "/issuer_probe_"
+    } else {
+        "/managed_lab_"
+    };
+    let db = url.path().strip_prefix(prefix).unwrap_or("");
     ensure!(
         url.scheme() == "postgresql"
             && url.host_str() == Some("127.0.0.1")
@@ -90,12 +98,22 @@ impl LabConfig {
             .split(',')
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        let verifier = ManagedVerifier::new(
-            &issuer,
-            &resource,
-            &clients,
-            &read_jwks(&setting("BRIDGE_MANAGED_LAB_JWKS")?)?,
-        )?;
+        let provider_probe = match env::var("BRIDGE_MANAGED_LAB_PROVIDER_PROBE").as_deref() {
+            Ok("true") => true,
+            Ok("false") | Err(_) => false,
+            _ => anyhow::bail!("invalid lab provider setting"),
+        };
+        let mcp_enabled = match env::var("BRIDGE_MANAGED_LAB_MCP_ENABLE").as_deref() {
+            Ok("true") => true,
+            Ok("false") | Err(_) => false,
+            _ => anyhow::bail!("invalid lab MCP setting"),
+        };
+        let jwks = read_jwks(&setting("BRIDGE_MANAGED_LAB_JWKS")?)?;
+        let verifier = if provider_probe {
+            ManagedVerifier::new_disposable_provider(&issuer, &resource, &clients, &jwks)?
+        } else {
+            ManagedVerifier::new(&issuer, &resource, &clients, &jwks)?
+        };
         let ui = match env::var("BRIDGE_MANAGED_LAB_UI_ENABLE").as_deref() {
             Ok("true") => Some(crate::managed_ui::UiConfig::load(
                 &read_jwks(&setting("BRIDGE_MANAGED_LAB_UI_FIXTURES")?)?,
@@ -106,7 +124,11 @@ impl LabConfig {
             Ok("false") | Err(_) => None,
             _ => anyhow::bail!("invalid lab UI setting"),
         };
-        let database = database_config(&setting("BRIDGE_MANAGED_LAB_DB_URL")?)?;
+        ensure!(
+            !provider_probe || (mcp_enabled && ui.is_none()),
+            "disposable provider requires isolated MCP and no UI"
+        );
+        let database = database_config(&setting("BRIDGE_MANAGED_LAB_DB_URL")?, provider_probe)?;
         let port = setting("BRIDGE_MANAGED_LAB_PORT")?
             .parse::<u16>()
             .map_err(|_| anyhow!("invalid lab port"))?;
@@ -126,6 +148,7 @@ impl LabConfig {
             database,
             port,
             ui,
+            mcp_enabled,
         })
     }
 
@@ -149,7 +172,12 @@ impl LabConfig {
             .route("/healthz", get(health))
             .route("/api/v1/{action}", post(action))
             .layer(DefaultBodyLimit::max(32 * 1024))
-            .with_state(state);
+            .with_state(state.clone());
+        let app = if self.mcp_enabled {
+            app.merge(mcp::router(state)?)
+        } else {
+            app
+        };
         let app = if let Some(ui) = ui {
             app.merge(ui)
         } else {
