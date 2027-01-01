@@ -63,7 +63,10 @@ public final class BridgeGrantMapper extends AbstractOIDCProtocolMapper implemen
                 .POST(HttpRequest.BodyPublishers.ofString(json)).build(), HttpResponse.BodyHandlers.ofString());
             // 204: only an initial enrollment token without selectors. The
             // managed resource rejects it. 403: revoked/mismatched; deny issue.
-            if (response.statusCode() == 204) return;
+            if (response.statusCode() == 204) {
+                if ("true".equals(System.getenv("BRIDGE_LAB_ONE_STEP"))) throw new IllegalStateException();
+                return;
+            }
             if (response.statusCode() != 200 || response.body().length() > 512)
                 throw new IllegalStateException();
             @SuppressWarnings("unchecked")

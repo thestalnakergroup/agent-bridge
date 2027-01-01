@@ -104,7 +104,8 @@ def is_callback(url):
     return (a.scheme, a.netloc, a.path) == (b.scheme,b.netloc,b.path)
 
 
-def browser_code(browser, origin, auth_endpoint, password, *, require_consent=False):
+def browser_code(browser, origin, auth_endpoint, password, *, require_consent=False,
+                 bridge_choice=None, require_bridge_consent=False, expect_denied=False):
     verifier = b64(secrets.token_bytes(48))
     challenge = b64(hashlib.sha256(verifier.encode()).digest())
     state, nonce = b64(secrets.token_bytes(24)), b64(secrets.token_bytes(24))
@@ -115,14 +116,21 @@ def browser_code(browser, origin, auth_endpoint, password, *, require_consent=Fa
         "code_challenge": challenge, "code_challenge_method": "S256",
     })
     consent_seen = False
+    bridge_seen = False
     for _ in range(14):
         if response.is_redirect:
             target = urljoin(str(response.url), response.headers.get("location", ""))
             if is_callback(target):
                 query = parse_qs(urlsplit(target).query)
+                if expect_denied:
+                    check(query.get("state") == [state] and "error" in query and "code" not in query,
+                          "expected authorization denial")
+                    check(not require_bridge_consent or bridge_seen,"denial did not exercise provider choice")
+                    return None
                 check(query.get("state") == [state] and "error" not in query and len(query.get("code", [])) == 1,
                       "authorization callback rejected")
                 check(not require_consent or consent_seen, "initial stock provider consent form not shown")
+                check(not require_bridge_consent or bridge_seen, "provider connection choice not shown")
                 # Never fetch the external-looking synthetic callback. The
                 # probe itself receives the code from the Location header.
                 return {"code":query["code"][0], "verifier":verifier,
@@ -130,12 +138,23 @@ def browser_code(browser, origin, auth_endpoint, password, *, require_consent=Fa
                         "authorization_fixture_id":str(uuid4())}
             response = browser.get(provider_url(target, origin))
             continue
+        if expect_denied and response.status_code in (400, 403):
+            check(not require_bridge_consent or bridge_seen,"denial did not exercise provider choice")
+            return None
         check(response.status_code == 200, f"authorization form HTTP {response.status_code}")
         parser = Forms()
         parser.feed(response.text)
         login = next((f for f in parser.forms if {"username","password"} <= f["names"]), None)
         consent = next((f for f in parser.forms if "accept" in f["names"]), None)
-        if login:
+        bridge = next((f for f in parser.forms if {"bridge_connection","bridge_accept"} <= f["names"]), None)
+        if bridge:
+            check(bridge_choice is not None and bridge["method"] == "post" and bridge["action"], "unexpected Bridge consent form")
+            bridge_seen = True
+            if not expect_denied:
+                check(bridge_choice in response.text, "approved choice missing from provider form")
+            response = browser.post(provider_url(urljoin(str(response.url),bridge["action"]),origin),
+                data={**bridge["hidden"],"bridge_connection":bridge_choice,"bridge_accept":"yes"})
+        elif login:
             check(login["method"] == "post" and login["action"], "unexpected login form")
             data = {**login["hidden"],"username":USERNAME,"password":password}
             response = browser.post(provider_url(urljoin(str(response.url),login["action"]),origin),data=data)

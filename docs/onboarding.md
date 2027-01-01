@@ -737,3 +737,9 @@ Before rollout, the normal person must see only one guided sign-in/consent exper
 the host must automatically refresh after consent before data access, without manual
 client IDs, secret entry or reconnect. Prove that on each actual supported host.
 Do not configure/install this JAR in existing Keycloak or migrate pilot data.
+
+### B10: provider-owned one-step consent lab (candidate)
+
+The same opt-in CI workflow also runs `--one-step` against a separate disposable realm. A Keycloak RequiredAction reads the validated authorization client notes and authenticated user, resolves an existing verified identity cookie or the provider's fresh root authentication-session ID, and uses the actual root+tab context for the B6 consent challenge. Its Keycloak-native HTML form carries only a chosen connection locator; challenge proof remains in the authentication session. The backend verifies the choice under B6 and binds it before the provider issues the code. Strict one-step mapper mode denies missing or revoked bindings and independently resolves the actual final signed session; there is no enrollment-only access token. If the provider candidate session and final attached session disagree, the mapper must deny token issuance. Reused SSO sessions cannot rebind, and older refreshes must retain their original grant.
+
+An abandoned authorization after confirmation, an expired/invalid code, or failed mapper may leave a reserved but unused grant. The current fixture is discarded; real operation requires pending-versus-issued accounting, bounded cleanup/revocation and independently verified session restart (never recycle a live session binding), before any production use. The fixture is restricted to the synthetic realm, fixed client, exact callback and local authenticated backend; no external host, credentials, or production service. Real host support, account enrollment and full data-plane/wakes remain separate acceptance gates.

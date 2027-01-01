@@ -59,4 +59,6 @@ jobs:
           mvn -B -f lab/keycloak-issuer/pom.xml package
           cargo build --locked --features managed-lab --bin agent-bridge-issuer-probe
       - name: Actual provider OAuth, binding and refresh test
-        run: python3 deploy/probe_keycloak_issuer.py --confirm-disposable
+        run: |
+          python3 deploy/probe_keycloak_issuer.py --confirm-disposable
+          python3 deploy/probe_keycloak_issuer.py --confirm-disposable --one-step

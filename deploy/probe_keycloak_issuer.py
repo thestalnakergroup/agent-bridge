@@ -111,6 +111,14 @@ def handler(lab):
                     result=lab.call("lookup",ctx)
                     if result is None:
                         return self.send(204)
+                elif self.path in ("/begin","/confirm"):
+                    check(secrets.compare_digest(self.headers.get("Authorization",""),"Bearer "+lab.secret),"fixture service auth")
+                    fields=json.loads(body);ctx=fields.pop("context")
+                    check(set(ctx)==set(lab.context) and all(ctx[k]==lab.context[k] for k in ("issuer","subject","client_id","resource")),"unexpected verified context")
+                    check(fields.pop("redirect")==CALLBACK,"unexpected redirect")
+                    required={"auth_id","challenge"} | ({"id","code","selected"} if self.path=="/confirm" else set())
+                    check(set(fields)==required,"unexpected provider payload")
+                    result=lab.call(self.path[1:],ctx,**fields)
                 elif self.path=="/consent":
                     check(self.headers.get("Origin")==f"http://127.0.0.1:{self.server.server_port}","same origin required")
                     values=parse_qs(body.decode(),strict_parsing=True)
@@ -153,7 +161,7 @@ def consent(lab,browser,local,token,keys,issuer,auth,selected):
           "consent replay accepted")
     return posted.json()
 
-def run():
+def run(one_step=False):
     jar=ROOT/"lab/keycloak-issuer/target/bridge-issuer-probe-0.1.0.jar"
     check(jar.is_file(),"compiled pinned Keycloak mapper required")
     port=free_port()
@@ -173,6 +181,9 @@ def run():
             client=next(c for c in config["clients"] if c["clientId"]==CLIENT)
             client["protocolMappers"].append({"name":"disposable-grant","protocol":"openid-connect",
                 "protocolMapper":"bridge-lab-grant-mapper","config":{"access.token.claim":"true"}})
+            if one_step:
+                config["requiredActions"]=[{"alias":"bridge-lab-consent","name":"Bridge lab connection consent",
+                    "providerId":"bridge-lab-consent","enabled":True,"defaultAction":False,"priority":10,"config":{}}]
             realm.write_text(json.dumps(config));realm.chmod(0o644)
             cert,key=path/"tls.crt",path/"tls.key"
             generated=subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1",
@@ -181,9 +192,9 @@ def run():
             check(generated.returncode==0,"TLS generation failed")
             cert.chmod(0o644);key.chmod(0o644)
             # Linux CI host networking, both Keycloak and fixture bound to loopback.
-            env={**os.environ,"BRIDGE_LAB_LOOKUP_URL":local+"/lookup","BRIDGE_LAB_LOOKUP_SECRET":lab.secret}
+            env={**os.environ,"BRIDGE_LAB_LOOKUP_URL":local+"/lookup","BRIDGE_LAB_LOOKUP_SECRET":lab.secret,"BRIDGE_LAB_ONE_STEP":"true" if one_step else "false"}
             cmd=["docker","run","-d","--rm","--name",container,"--network","host",
-                 "-e","BRIDGE_LAB_LOOKUP_URL","-e","BRIDGE_LAB_LOOKUP_SECRET",
+                 "-e","BRIDGE_LAB_LOOKUP_URL","-e","BRIDGE_LAB_LOOKUP_SECRET","-e","BRIDGE_LAB_ONE_STEP",
                  "-v",f"{realm}:/opt/keycloak/data/import/{REALM}-realm.json:ro",
                  "-v",f"{jar}:/opt/keycloak/providers/bridge-issuer-probe.jar:ro",
                  "-v",f"{cert}:/tmp/probe.crt:ro","-v",f"{key}:/tmp/probe.key:ro",
@@ -205,6 +216,9 @@ def run():
                 auth=provider_url(doc["authorization_endpoint"],origin)
                 exchange=provider_url(doc["token_endpoint"],origin)
                 keys=a.get(provider_url(doc["jwks_uri"],origin)).json()
+                if one_step:
+                    run_one_step(lab,a,b,origin,auth,exchange,password,keys,issuer,tls)
+                    return
                 first=browser_code(a,origin,auth,password,require_consent=True)
                 ta=code_exchange(a,exchange,first)
                 context_a,_=verify_access(ta["access_token"],keys,issuer)
@@ -246,10 +260,49 @@ def run():
         server.shutdown();server.server_close();thread.join()
         lab.call("drop",lab.context)
 
+def run_one_step(lab,a,b,origin,auth,exchange,password,keys,issuer,tls):
+    # One explicit provider-owned form, then real code exchange already has
+    # signed Bridge selectors. No enrollment token or host-side consent step.
+    first=browser_code(a,origin,auth,password,require_consent=True,
+        bridge_choice=lab.options[0]["connection"],require_bridge_consent=True)
+    ta=code_exchange(a,exchange,first)
+    context_a,profile=verify_access(ta["access_token"],keys,issuer)
+    check(all(profile.values()),"first code profile invalid")
+    grant_a=lab.call("lookup",context_a)
+    check(grant_a and grant_a["connection_id"]==lab.options[0]["connection"],"provider first code selected wrong connection")
+    verify_bound(ta["access_token"],keys,issuer,context_a,grant_a)
+    lab.call("read",context_a,selected=grant_a["connection_id"],grant=grant_a["grant_id"])
+    ra=refresh(a,exchange,ta);verify_bound(ra["access_token"],keys,issuer,context_a,grant_a)
+    print("FIRST real authorization-code exchange signed exact Bridge grant following provider-owned consent",flush=True)
+    second=browser_code(b,origin,auth,password,bridge_choice=lab.options[1]["connection"],require_bridge_consent=True)
+    tb=code_exchange(b,exchange,second)
+    context_b,_=verify_access(tb["access_token"],keys,issuer)
+    check(context_b["session_id"]!=context_a["session_id"],"provider sessions collapsed")
+    grant_b=lab.call("lookup",context_b)
+    check(grant_b and grant_b["connection_id"]==lab.options[1]["connection"],"second selection wrong")
+    verify_bound(tb["access_token"],keys,issuer,context_b,grant_b)
+    rb=refresh(b,exchange,tb);verify_bound(rb["access_token"],keys,issuer,context_b,grant_b)
+    browser_code(a,origin,auth,password,bridge_choice=lab.options[1]["connection"],expect_denied=True)
+    old=refresh(a,exchange,ra);verify_bound(old["access_token"],keys,issuer,context_a,grant_a)
+    with httpx.Client(verify=tls,trust_env=False,follow_redirects=False,timeout=15) as negative:
+        browser_code(negative,origin,auth,password,bridge_choice=str(uuid4()),require_bridge_consent=True,expect_denied=True)
+    with httpx.Client(verify=tls,trust_env=False,follow_redirects=False,timeout=15) as negative:
+        bad=browser_code(negative,origin,auth,password,bridge_choice=lab.options[0]["connection"],require_bridge_consent=True)
+        code_exchange(negative,exchange,bad,verifier=b64(secrets.token_bytes(48)),expect_success=False)
+    lab.call("revoke",context_a,workspace=lab.options[0]["workspace"],grant=grant_a["grant_id"])
+    check(refresh(a,exchange,old,allow_denied=True) is None,"revoked token refreshed")
+    try: lab.call("read",context_a,selected=grant_a["connection_id"],grant=grant_a["grant_id"])
+    except ProbeFailure: pass
+    else: raise ProbeFailure("revoked grant accessible")
+    verify_bound(refresh(b,exchange,rb)["access_token"],keys,issuer,context_b,grant_b)
+    print("One-step distinct grants, attempted SSO switch denied, old refresh stable, foreign selection and bad PKCE denied, revoke isolated",flush=True)
+
+
 if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--confirm-disposable",action="store_true",required=True)
-    parser.parse_args()
-    try: run()
+    parser.add_argument("--one-step",action="store_true")
+    args=parser.parse_args()
+    try: run(args.one_step)
     except ProbeFailure as e: raise SystemExit("ISSUER PROBE BLOCKED: "+str(e)) from None
     except Exception as e: raise SystemExit("ISSUER PROBE BLOCKED: "+type(e).__name__) from None
