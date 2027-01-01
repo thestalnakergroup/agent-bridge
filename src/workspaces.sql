@@ -41,3 +41,30 @@ CREATE TABLE managed_bridge.invites (
     FOREIGN KEY (workspace_id, issued_by) REFERENCES managed_bridge.members(workspace_id, id),
     CHECK (consumed_at IS NULL OR canceled_at IS NULL)
 );
+
+-- Operator-registered public OAuth metadata. No client credentials belong here.
+-- A registered client/resource pair is exact, immutable and issuer-specific.
+CREATE TABLE managed_bridge.host_clients (
+    id TEXT PRIMARY KEY,
+    issuer TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    revoked_at TIMESTAMPTZ,
+    UNIQUE (issuer, client_id, resource)
+);
+-- A human account may own multiple assistant connections, potentially on the
+-- same OAuth host, in one or many workspaces. Each ID is a permanent selector,
+-- NOT a secret and NOT sufficient authorization without the verified grant.
+CREATE TABLE managed_bridge.connections (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    host_id TEXT NOT NULL REFERENCES managed_bridge.host_clients(id),
+    alias TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    revoked_at TIMESTAMPTZ,
+    UNIQUE (workspace_id, alias),
+    FOREIGN KEY (workspace_id, member_id) REFERENCES managed_bridge.members(workspace_id, id)
+);
+CREATE INDEX managed_connections_member ON managed_bridge.connections (workspace_id, member_id);

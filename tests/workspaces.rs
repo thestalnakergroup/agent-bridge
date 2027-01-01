@@ -1,5 +1,5 @@
 //! Disposable PostgreSQL integration test. Never point the fixture at production.
-use agent_bridge::workspaces::*;
+use agent_bridge::{connections::*, workspaces::*};
 use postgres::{Config, NoTls};
 use std::{env, thread};
 use uuid::Uuid;
@@ -23,6 +23,15 @@ const THIRD: VerifiedIdentity<'static> = VerifiedIdentity {
 
 #[test]
 fn managed_membership_transactions() -> anyhow::Result<()> {
+    with_database(run)
+}
+
+#[test]
+fn managed_connection_transactions() -> anyhow::Result<()> {
+    with_database(run_connections)
+}
+
+fn with_database(test: fn(Config) -> anyhow::Result<()>) -> anyhow::Result<()> {
     let Ok(url) = env::var("BRIDGE_TEST_DATABASE_URL") else {
         eprintln!("BRIDGE_TEST_DATABASE_URL absent; skipping PostgreSQL integration");
         return Ok(());
@@ -40,7 +49,7 @@ fn managed_membership_transactions() -> anyhow::Result<()> {
     let db = format!("managed_test_{}", Uuid::new_v4().simple());
     admin.batch_execute(&format!("CREATE DATABASE \"{db}\""))?;
     config.dbname(&db);
-    let test = run(config);
+    let test = test(config);
     admin.batch_execute(&format!("DROP DATABASE \"{db}\" WITH (FORCE)"))?;
     test
 }
@@ -163,5 +172,273 @@ fn run(config: Config) -> anyhow::Result<()> {
         assert!(redeem_invite(&mut client, &three.workspace_id, PEER, &grant.code).is_err());
     }
     assert!(issue_invite(&mut client, &three.workspace_id, THIRD, PEER, "peer", 60).is_err());
+    Ok(())
+}
+
+const RESOURCE: &str = "https://bridge.example.invalid/mcp";
+const HOST_CLIENT: &str = "assistant-host";
+
+fn verified_grant<'a>(
+    identity: VerifiedIdentity<'a>,
+    connection: &'a Connection,
+) -> VerifiedConnectionGrant<'a> {
+    VerifiedConnectionGrant {
+        identity,
+        oauth_client_id: HOST_CLIENT,
+        resource: RESOURCE,
+        connection_id: &connection.connection_id,
+    }
+}
+
+fn run_connections(config: Config) -> anyhow::Result<()> {
+    use std::{sync::mpsc, time::Duration};
+    let mut client = config.connect(NoTls)?;
+    install_schema(&mut client)?;
+    let one = create_workspace(&mut client, OWNER, "owner")?;
+    let two = create_workspace(&mut client, OWNER, "owner")?;
+    let three = create_workspace(&mut client, OTHER, "owner")?;
+    let host = register_host(&mut client, OWNER.issuer, HOST_CLIENT, RESOURCE)?;
+    let other_host = register_host(&mut client, OTHER.issuer, HOST_CLIENT, RESOURCE)?;
+    assert!(register_host(&mut client, OWNER.issuer, HOST_CLIENT, RESOURCE).is_err());
+    assert!(
+        register_host(
+            &mut client,
+            OWNER.issuer,
+            HOST_CLIENT,
+            "https://user:secret@bridge.example.invalid/mcp"
+        )
+        .is_err()
+    );
+    assert!(
+        register_host(
+            &mut client,
+            OWNER.issuer,
+            HOST_CLIENT,
+            "http://bridge.example.invalid/mcp"
+        )
+        .is_err()
+    );
+    assert!(
+        create_connection(
+            &mut client,
+            &one.workspace_id,
+            OTHER,
+            &other_host,
+            "false-owner"
+        )
+        .is_err()
+    );
+    assert!(
+        create_connection(
+            &mut client,
+            &one.workspace_id,
+            OWNER,
+            &other_host,
+            "mismatched-issuer"
+        )
+        .is_err()
+    );
+    let first = create_connection(&mut client, &one.workspace_id, OWNER, &host, "assistant")?;
+    let second = create_connection(&mut client, &two.workspace_id, OWNER, &host, "assistant")?;
+    let third = create_connection(
+        &mut client,
+        &one.workspace_id,
+        OWNER,
+        &host,
+        "second-assistant",
+    )?;
+    let foreign = create_connection(
+        &mut client,
+        &three.workspace_id,
+        OTHER,
+        &other_host,
+        "assistant",
+    )?;
+    assert_ne!(first.connection_id, second.connection_id);
+    assert_eq!(first.member_id, third.member_id);
+    assert_ne!(first.member_id, second.member_id);
+    assert!(create_connection(&mut client, &one.workspace_id, OWNER, &host, "assistant").is_err());
+    // Exact grant constraints independently block altered issuer, subject,
+    // client, resource and invalid selectors. No caller workspace parameter.
+    {
+        let mut tx = client.transaction()?;
+        assert_eq!(
+            resolve_connection(&mut tx, verified_grant(OWNER, &first))?,
+            first
+        );
+        assert_eq!(
+            resolve_connection(&mut tx, verified_grant(OWNER, &second))?,
+            second
+        );
+        assert_eq!(
+            resolve_connection(&mut tx, verified_grant(OWNER, &third))?,
+            third
+        );
+        assert_eq!(
+            resolve_connection(&mut tx, verified_grant(OTHER, &foreign))?,
+            foreign
+        );
+        assert!(resolve_connection(&mut tx, verified_grant(OTHER, &first)).is_err());
+        assert!(resolve_connection(&mut tx, verified_grant(PEER, &first)).is_err());
+        let grant = verified_grant(OWNER, &first);
+        assert!(
+            resolve_connection(
+                &mut tx,
+                VerifiedConnectionGrant {
+                    oauth_client_id: "other-host",
+                    ..grant
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_connection(
+                &mut tx,
+                VerifiedConnectionGrant {
+                    resource: "https://bridge.example.invalid/api",
+                    ..grant
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_connection(
+                &mut tx,
+                VerifiedConnectionGrant {
+                    connection_id: "assistant",
+                    ..grant
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_connection(
+                &mut tx,
+                VerifiedConnectionGrant {
+                    connection_id: "",
+                    ..grant
+                }
+            )
+            .is_err()
+        );
+        tx.commit()?;
+    }
+    // Higher isolation snapshot could bypass revocation freshness; reject it.
+    {
+        let mut tx = client
+            .build_transaction()
+            .isolation_level(postgres::IsolationLevel::RepeatableRead)
+            .start()?;
+        assert!(resolve_connection(&mut tx, verified_grant(OWNER, &first)).is_err());
+        tx.rollback()?;
+    }
+    let invite = issue_invite(&mut client, &one.workspace_id, OWNER, PEER, "peer", 60)?;
+    let peer = redeem_invite(&mut client, &one.workspace_id, PEER, &invite.code)?;
+    let peer_agent = create_connection(&mut client, &one.workspace_id, PEER, &host, "peer-agent")?;
+    assert_eq!(peer_agent.member_id, peer.member_id);
+    assert!(revoke_connection(&mut client, &one.workspace_id, PEER, &first.connection_id).is_err());
+    assert!(
+        revoke_connection(&mut client, &two.workspace_id, OWNER, &first.connection_id).is_err()
+    );
+    // Revocation waits until a scoped authority transaction finishes.
+    {
+        let mut tx = client.transaction()?;
+        assert_eq!(
+            resolve_connection(&mut tx, verified_grant(PEER, &peer_agent))?,
+            peer_agent
+        );
+        let c = config.clone();
+        let w = one.workspace_id.clone();
+        let connection_id = peer_agent.connection_id.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut conn = c.connect(NoTls).unwrap();
+            started_tx.send(()).unwrap();
+            done_tx
+                .send(revoke_connection(&mut conn, &w, OWNER, &connection_id))
+                .unwrap();
+        });
+        started_rx.recv()?;
+        assert!(matches!(
+            done_rx.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        tx.commit()?;
+        done_rx.recv_timeout(Duration::from_secs(10))??;
+        worker.join().expect("revocation worker panicked");
+    }
+    {
+        let mut tx = client.transaction()?;
+        assert!(resolve_connection(&mut tx, verified_grant(PEER, &peer_agent)).is_err());
+        assert_eq!(
+            resolve_connection(&mut tx, verified_grant(OWNER, &first))?,
+            first
+        );
+        tx.commit()?;
+    }
+    assert!(create_connection(&mut client, &one.workspace_id, PEER, &host, "peer-agent").is_err());
+    let after = create_connection(
+        &mut client,
+        &one.workspace_id,
+        PEER,
+        &host,
+        "new-peer-agent",
+    )?;
+    revoke_member(&mut client, &one.workspace_id, OWNER, &peer.member_id)?;
+    {
+        let mut tx = client.transaction()?;
+        assert!(resolve_connection(&mut tx, verified_grant(PEER, &after)).is_err());
+        tx.commit()?;
+    }
+    assert!(create_connection(&mut client, &one.workspace_id, PEER, &host, "yet-another").is_err());
+    // Self revocation is local; disabling the registered host invalidates
+    // every remaining connection at this issuer only, preserving history.
+    revoke_connection(&mut client, &one.workspace_id, OWNER, &first.connection_id)?;
+    {
+        let mut tx = client.transaction()?;
+        assert_eq!(
+            resolve_connection(&mut tx, verified_grant(OWNER, &second))?,
+            second
+        );
+        let c = config.clone();
+        let h = host.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut conn = c.connect(NoTls).unwrap();
+            started_tx.send(()).unwrap();
+            done_tx.send(revoke_host(&mut conn, &h)).unwrap();
+        });
+        started_rx.recv()?;
+        assert!(matches!(
+            done_rx.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        tx.commit()?;
+        done_rx.recv_timeout(Duration::from_secs(10))??;
+        worker.join().expect("host revocation worker panicked");
+    }
+    {
+        let mut tx = client.transaction()?;
+        assert!(resolve_connection(&mut tx, verified_grant(OWNER, &second)).is_err());
+        assert!(resolve_connection(&mut tx, verified_grant(OWNER, &third)).is_err());
+        assert_eq!(
+            resolve_connection(&mut tx, verified_grant(OTHER, &foreign))?,
+            foreign
+        );
+        tx.commit()?;
+    }
+    assert!(
+        create_connection(
+            &mut client,
+            &one.workspace_id,
+            OWNER,
+            &host,
+            "new-owner-agent"
+        )
+        .is_err()
+    );
+    assert!(register_host(&mut client, OWNER.issuer, HOST_CLIENT, RESOURCE).is_err());
     Ok(())
 }

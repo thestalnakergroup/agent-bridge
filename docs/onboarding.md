@@ -72,8 +72,8 @@ disposable database may be used to install and test this phase.
   not email. Separate workspace memberships have stable immutable IDs and
   workspace-local permanently reserved aliases. The same account can own or
   join several workspaces. A membership is **not** an assistant connection:
-  a later connection table must bind a stable connection/agent ID, host and
-  server-approved authorization to the human membership. No global one-person /
+  the staged B2 connection table binds a stable connection/agent ID, registered
+  host and server-derived grant selector to the human membership. No global one-person /
   one-agent assumption, and no caller-supplied workspace or alias grants access.
 - The first owner is bootstrapped atomically; only an active owner in the selected
   workspace can issue a pre-bound collaborator invitation, cancel it, or revoke
@@ -87,8 +87,8 @@ disposable database may be used to install and test this phase.
 
 ### Remaining release gates
 
-1. Implement a verified-token-to-connection directory and explicit managed
-   runtime distinct from static compatibility; scope all data including
+1. Integrate the staged B2 connection directory with a verified-token-to-connection
+   grant issuer/resolver and explicit managed runtime distinct from static compatibility; scope all data including
    task/message retrieval, cursor, peer list, idempotency, A2A context and external
    IDs, event subscriptions/outbox, email wake, audit and media. Resolve workspace
    from server-approved binding; enforce current membership and connection
@@ -124,3 +124,71 @@ The current integration test uses a randomly named throwaway database created
 from `BRIDGE_TEST_DATABASE_URL`. Do not point it at a live database; use only
 the disposable PostgreSQL service already configured in CI. The fixture additionally requires the loopback host, synthetic bridge_test role and postgres maintenance database. It validates the
 library state transitions, not hosted OAuth or broker tenant isolation.
+
+
+## B2. Offline assistant connection binding (implemented, runtime still pending)
+
+The `agent_bridge::connections` library adds operator-registered public host
+metadata and an immutable assistant connection linked to a human membership.
+An owner can belong to many workspaces and enroll several assistant connections
+under one membership, including multiple connections on the same registered
+OAuth client. A registered host is the **exact** issuer + OAuth client ID +
+Bridge resource URI. No client secret is stored, accepted by this module, or
+required from the end user. Register/revoke-host functions are offline
+operator primitives, not customer API methods. Connection creation must be
+initiated by the independently authenticated member themselves, after explicit
+approval in the future management UI; an owner cannot create a collaborator's
+connection merely by selecting their name. An active owner or the member may
+revoke a connection. Revocation does not erase history or recycle IDs/aliases.
+
+### Required trust boundary before exposing a route
+
+- The runtime must verify signature, pinned issuer, audience/resource binding,
+  token type, expiration/not-before and access scope using a registered
+  authorization-server key, then establish issuer, stable subject and an
+  issuer-defined authoritative OAuth client identifier (e.g. a validated
+  `client_id` or `azp` claim). Do not treat a client-supplied header, body
+  parameter, JWT payload without signature verification or email as authority.
+  An issuer must actually bind the grant to the exact resource; a request URI
+  or unverified claim is not evidence of intended audience. An unrecognized
+  issuer, missing or ambiguous client claim, conflicts between claims or wrong
+  resource must fail closed.
+- A separate **connection selector** must originate from a verified
+  issuer-controlled grant claim or a proven server-owned binding to the
+  authenticated protocol session, issued only after independent member consent
+  for this exact connection. A connection ID is an opaque identifier, NOT a
+  bearer secret. Never accept a connection ID from a request body/header/query
+  as sufficient to choose which workspace the OAuth bearer can access. Never
+  pick the first workspace, most recent connection or a default based on
+  issuer/subject/client. The resolver accepts the verified grant context, not
+  any workspace parameter, derives the workspace through the immutable
+  connection record, then rechecks the exact tuple and active connection,
+  membership and host under database locks. This library intentionally does
+  not implement JWT verification or the issuer-side selector/consent flow.
+- Standard OAuth may yield the same issuer/subject/client/resource tuple for
+  two separate connections. Hosts unable to support the required selector or
+  independently verified session binding cannot safely choose a workspace.
+  No fallback even when there is currently only one eligible workspace.
+  ChatGPT, Muse, and other hosts require a tested, provider-supported binding
+  mechanism before managed rollout; neither generic OAuth metadata nor the
+  private pilot proves this. An operator registers a host once; ordinary users
+  do not paste a client ID or client secret.
+- All privileged data operations must use READ COMMITTED, resolve authority in
+  the same PostgreSQL transaction as the affected operation, and enforce the
+  resolved workspace/connection throughout. The resolver holds the workspace
+  row lock and then host shared lock until transaction end; member or
+  connection revocation serializes on the workspace lock, and operator host
+  disablement serializes on the host lock. A stale snapshot can undermine the
+  recheck; higher isolation levels are rejected by the staged workspace lock
+  helper. No cached authorization replay may outlive transaction commit.
+
+No REST/MCP/A2A, events, broker, mail or idempotency paths use this yet. Do not
+install the schema into an existing pilot or enable managed traffic. B2 extends
+the fresh disposable B1 schema; there is no live upgrade/import, no assistant
+messages/tasks in this schema and no cross-workspace data-plane claims. Future
+data-plane work must isolate all reads/writes, delivery and request replay,
+then run the end-to-end synthetic host acceptance gates above before a migration
+dry run. Local PostgreSQL tests include multiple connections for one member and
+one issuer/subject/client across distinct workspaces, exact client/resource/
+identity matching, missing or invalid selectors, permanent aliases and
+revocation/host disablement races.

@@ -1,8 +1,8 @@
 //! Offline, staged membership primitives for managed Bridge.
 //!
 //! Inputs identifying a person must come exclusively from a trusted, verified
-//! issuer/subject binding, never request fields. No HTTP routes, assistant
-//! connection bindings, static-pilot import, or managed authorization exist yet.
+//! issuer/subject binding, never request fields. No HTTP routes, static-pilot import, token verification, or managed
+//! data-plane authorization exist yet.
 //! All mutating methods serialize on the workspace row. Future operations that
 //! access workspace data MUST obtain the same lock, validate the current member
 //! and connection, and execute in that transaction; this module alone does not
@@ -44,11 +44,11 @@ pub fn install_schema(client: &mut Client) -> Result<()> {
     Ok(())
 }
 
-fn id() -> String {
+pub(crate) fn id() -> String {
     Uuid::new_v4().to_string()
 }
 
-fn validate_identity(identity: VerifiedIdentity<'_>) -> Result<()> {
+pub(crate) fn validate_identity(identity: VerifiedIdentity<'_>) -> Result<()> {
     ensure!(
         identity.issuer.starts_with("https://")
             && identity.issuer.len() <= 2048
@@ -64,7 +64,7 @@ fn validate_identity(identity: VerifiedIdentity<'_>) -> Result<()> {
     Ok(())
 }
 
-fn validate_alias(alias: &str) -> Result<()> {
+pub(crate) fn validate_alias(alias: &str) -> Result<()> {
     ensure!(
         !alias.is_empty()
             && alias.len() <= 64
@@ -93,7 +93,15 @@ fn account(tx: &mut Transaction<'_>, identity: VerifiedIdentity<'_>) -> Result<S
         .get(0))
 }
 
-fn lock_workspace(tx: &mut Transaction<'_>, workspace_id: &str) -> Result<()> {
+pub(crate) fn lock_workspace(tx: &mut Transaction<'_>, workspace_id: &str) -> Result<()> {
+    // A stale snapshot after waiting for the row lock could otherwise admit
+    // revoked authority. All callers, including future data operations, must
+    // use READ COMMITTED and re-read authority after taking the lock.
+    let isolation: String = tx.query_one("SHOW transaction_isolation", &[])?.get(0);
+    ensure!(
+        isolation == "read committed",
+        "managed authority requires READ COMMITTED"
+    );
     ensure!(
         tx.query_opt(
             "SELECT id FROM managed_bridge.workspaces WHERE id = $1 FOR UPDATE",
