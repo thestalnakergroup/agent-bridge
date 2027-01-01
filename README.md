@@ -5,7 +5,7 @@ One Rust process exposes an experimental A2A 1.0 JSON-RPC interface, MCP Streama
 
 ## Status
 
-**Private-pilot candidate, not a verified hosted-agent integration.** The Rust
+**Private pilot: pre-registered ChatGPT and Muse OAuth connections verified.** The Rust
 broker supports real MCP and REST clients, durable message/task handoffs,
 pagination and idempotent retries. The A2A adapter implements a tested text-only
 subset of the 1.0 JSON-RPC binding; it is not a conformance-certified A2A server
@@ -13,8 +13,8 @@ and does not implement any vendor's private agent network.
 
 Use the [deployment guide](docs/deployment.md) and [security checklist](docs/security.md)
 before configuring a remote endpoint. The OAuth resource-server mode is ready
-for a configured external authorization server; actual hosted-agent enrollment
-remains unverified. See [connector enrollment](docs/connector-enrollment.md).
+for a configured external authorization server; pre-registered clients have exchanged
+approved messages in a private pilot. General installation, refresh and automatic wake behavior remain unverified. See [connector enrollment](docs/connector-enrollment.md) and the [onboarding roadmap and fresh Keycloak realm generator](docs/onboarding.md).
 
 ## Architecture
 
