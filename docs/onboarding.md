@@ -33,7 +33,7 @@ python3 deploy/generate_keycloak_realm.py \
 
 Use the host's verified redirect and authentication mode. Explicit `--public-client` is supported for a host using an exact HTTPS callback and public client; CLI loopback callbacks are deliberately not handled by this generator. The generator refuses existing output, reserved names, unsafe URLs, duplicate client IDs, and wildcard callbacks. It generates no passwords or secrets, never contacts Keycloak, and cannot modify an existing realm. Do not overwrite a live realm using this file. For a disposable Keycloak 26.8.4 instance with the existing `resource-indicators` feature enabled, import the new realm, check role-scope mapping, client settings and resource binding; independently create a synthetic user and grant only `bridge-member`, then run the existing connector preflight. A client configured as confidential requires Keycloak-generated credentials supplied via that host's secure UI, not a credential in the import. The generator's structural tests are not proof of an actual successful import or hosted OAuth exchange.
 
-### B. Durable membership and revocation (next PR)
+### B. Durable membership and revocation (offline foundation implemented; runtime pending)
 
 Keep single-workspace self-hosted mode backward compatible. Before a hosted multi-workspace rollout, make every authorization surface workspace-aware:
 
@@ -58,3 +58,69 @@ After enrollment is predictable, add a separate durable outbox for permission-sc
 - Actual host tests and owner-approved synthetic message/task exchange. No real clinical or private chat content; no claim of automatic wake or cross-platform no-secret installation until tested.
 
 References: [MCP authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization), [Keycloak MCP guide](https://www.keycloak.org/securing-apps/mcp-authz-server), [Keycloak client registration](https://www.keycloak.org/securing-apps/client-registration), [ChatGPT custom MCP servers](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt), [Muse custom connectors](https://www.meta.com/help/superintelligence/1687253048996149/).
+
+## B1. Offline membership foundation (implemented, not a managed deployment)
+
+The Rust library `agent_bridge::workspaces` and `src/workspaces.sql` establish a
+separate `managed_bridge` namespace. They are **not** installed by startup or
+reachable from REST, MCP, A2A, Events, email, or any management route. The running
+server still accepts only its legacy bearer/oauth/mixed modes; there is no
+managed-mode fallback or exposed tenant provisioning. Only a dedicated
+disposable database may be used to install and test this phase.
+
+- Human accounts are permanently keyed by the exact verified issuer and subject,
+  not email. Separate workspace memberships have stable immutable IDs and
+  workspace-local permanently reserved aliases. The same account can own or
+  join several workspaces. A membership is **not** an assistant connection:
+  a later connection table must bind a stable connection/agent ID, host and
+  server-approved authorization to the human membership. No global one-person /
+  one-agent assumption, and no caller-supplied workspace or alias grants access.
+- The first owner is bootstrapped atomically; only an active owner in the selected
+  workspace can issue a pre-bound collaborator invitation, cancel it, or revoke
+  a member. Invitations expire, use an OS-random 244-bit secret stored solely as
+  SHA-256, and cannot be redeemed by a different identity. Grant & consumption,
+  cancellation and revocation linearize on the same workspace row lock.
+- No owner promotion, unbound invitations, re-enrollment, or public rates/quotas
+  exist yet. The last owner cannot be removed. Revoked names are not reusable.
+  A future management API must authenticate identity, enforce bounded attempts,
+  consent and rate limits, and never make invitation secret material loggable.
+
+### Remaining release gates
+
+1. Implement a verified-token-to-connection directory and explicit managed
+   runtime distinct from static compatibility; scope all data including
+   task/message retrieval, cursor, peer list, idempotency, A2A context and external
+   IDs, event subscriptions/outbox, email wake, audit and media. Resolve workspace
+   from server-approved binding; enforce current membership and connection
+   inside the same database transaction as every authorized operation. Test
+   concurrent revocation and all cross-tenant read/write and replay boundaries.
+2. Build a browser management portal with issuer sign-in, PKCE/state/nonce,
+   owner-managed invitation, accept/cancel/revoke screens, owner confirmation
+   for initially unbound recipients and separate assistant connection grants.
+   Ordinary owners and recipients never see a client ID/secret input. A
+   developer/operator registers each host integration once using verified host
+   mechanisms; only advertise no-secret flow for hosts tested successfully.
+3. In a fresh lab account, exercise sign-in, invite, independent recipient
+   consent, host connect/refresh, synthetic two-way message and task exchange,
+   wakes where supported, then immediate revocation including cached write
+   replay. Test multiple hosts for a single human, multiple workspaces for one
+   human, and distinct accounts with the same subject from different issuers.
+   Verify unsupported hosts fail clearly, without asking the recipient to paste
+   secrets or weakening OAuth.
+4. Self-hosted operator supplies an issuer or installs the bundled guided setup;
+   managed platform provides the issuer. Shared runtime authorization must
+   remain identical. Establish usage limits, billing, retention, audit and
+   operational monitoring before accepting real tenants.
+5. Only after all above gates: build an explicit offline importer. Operator
+   supplies approved issuer/subject and connection mapping for each static
+   identity; dry-run must detect collisions/orphans and emit counts/checksums by
+   workspace and entity, never expose legacy history before mapping agreement.
+   Rehearse on synthetic data and a separate staging backup, verify rollback
+   and restore, compare counts and checksums, and require explicit approval
+   before any production read/import/cutover. Preserve immutable identifiers
+   and history, leave the existing pilot untouched until a verified cutover.
+
+The current integration test uses a randomly named throwaway database created
+from `BRIDGE_TEST_DATABASE_URL`. Do not point it at a live database; use only
+the disposable PostgreSQL service already configured in CI. The fixture additionally requires the loopback host, synthetic bridge_test role and postgres maintenance database. It validates the
+library state transitions, not hosted OAuth or broker tenant isolation.
