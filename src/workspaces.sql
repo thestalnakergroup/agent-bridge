@@ -137,3 +137,54 @@ CREATE TABLE managed_bridge.requests (
     FOREIGN KEY (workspace_id,task_id) REFERENCES managed_bridge.tasks(workspace_id,id),
     CHECK ((task_id IS NULL AND status IS NULL) OR task_id IS NOT NULL)
 );
+
+-- Offline wake staging. Route references are opaque UUID handles to a protected,
+-- verified delivery configuration (not a destination address or credential).
+CREATE TABLE managed_bridge.wake_routes (
+    workspace_id TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('mcp_event','email')),
+    route_ref TEXT NOT NULL UNIQUE CHECK (route_ref ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'),
+    consented_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    revoked_at TIMESTAMPTZ,
+    PRIMARY KEY(workspace_id,recipient,id),
+    FOREIGN KEY(workspace_id,recipient) REFERENCES managed_bridge.connections(workspace_id,id)
+);
+CREATE UNIQUE INDEX managed_active_route_kind ON managed_bridge.wake_routes(workspace_id,recipient,kind) WHERE revoked_at IS NULL;
+CREATE TABLE managed_bridge.wake_subscriptions (
+    workspace_id TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    id TEXT NOT NULL,
+    route_id TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    revoked_at TIMESTAMPTZ,
+    PRIMARY KEY(workspace_id,recipient,id),
+    UNIQUE(workspace_id,recipient,route_id),
+    UNIQUE(workspace_id,id),
+    FOREIGN KEY(workspace_id,recipient,route_id) REFERENCES managed_bridge.wake_routes(workspace_id,recipient,id)
+);
+ALTER TABLE managed_bridge.messages ADD UNIQUE(workspace_id,id,recipient);
+CREATE TABLE managed_bridge.wake_outbox (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    subscription_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','claimed','delivered','failed','canceled')),
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 5),
+    available_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    lease_hash BYTEA CHECK (octet_length(lease_hash)=32),
+    lease_expires_at TIMESTAMPTZ,
+    prepared_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    finished_at TIMESTAMPTZ,
+    UNIQUE(workspace_id,recipient,subscription_id,message_id),
+    FOREIGN KEY(workspace_id,recipient,subscription_id) REFERENCES managed_bridge.wake_subscriptions(workspace_id,recipient,id),
+    FOREIGN KEY(workspace_id,message_id,recipient) REFERENCES managed_bridge.messages(workspace_id,id,recipient),
+    CHECK ((status='claimed' AND attempts>0 AND lease_hash IS NOT NULL AND lease_expires_at IS NOT NULL)
+        OR (status<>'claimed' AND lease_hash IS NULL AND lease_expires_at IS NULL AND prepared_at IS NULL)),
+    CHECK ((status IN ('delivered','failed','canceled') AND finished_at IS NOT NULL)
+        OR (status IN ('pending','claimed') AND finished_at IS NULL))
+);
+CREATE INDEX managed_wake_pending ON managed_bridge.wake_outbox(available_at,id) WHERE status IN ('pending','claimed');

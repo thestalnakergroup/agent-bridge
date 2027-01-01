@@ -1,5 +1,5 @@
 //! Disposable PostgreSQL integration test. Never point the fixture at production.
-use agent_bridge::{connections::*, managed_data::*, workspaces::*};
+use agent_bridge::{connections::*, managed_data::*, managed_wakes::*, workspaces::*};
 use postgres::{Config, NoTls};
 use std::{env, thread};
 use uuid::Uuid;
@@ -34,6 +34,11 @@ fn managed_connection_transactions() -> anyhow::Result<()> {
 #[test]
 fn managed_data_transactions() -> anyhow::Result<()> {
     with_database(run_data)
+}
+
+#[test]
+fn managed_wake_transactions() -> anyhow::Result<()> {
+    with_database(run_wakes)
 }
 
 fn with_database(test: fn(Config) -> anyhow::Result<()>) -> anyhow::Result<()> {
@@ -802,5 +807,382 @@ fn run_data(config: Config) -> anyhow::Result<()> {
         get_message(&mut client, ga2, &cross.message_id)?.body,
         "synthetic"
     );
+    Ok(())
+}
+
+fn run_wakes(config: Config) -> anyhow::Result<()> {
+    let mut client = config.connect(NoTls)?;
+    install_schema(&mut client)?;
+    let one = create_workspace(&mut client, OWNER, "owner")?;
+    let two = create_workspace(&mut client, OWNER, "owner")?;
+    let host = register_host(&mut client, OWNER.issuer, HOST_CLIENT, RESOURCE)?;
+    let a = create_connection(&mut client, &one.workspace_id, OWNER, &host, "agent-a")?;
+    let invite = issue_invite(&mut client, &one.workspace_id, OWNER, PEER, "peer", 60)?;
+    let peer = redeem_invite(&mut client, &one.workspace_id, PEER, &invite.code)?;
+    let b = create_connection(&mut client, &one.workspace_id, PEER, &host, "agent-b")?;
+    let a2 = create_connection(&mut client, &two.workspace_id, OWNER, &host, "agent-a")?;
+    let b2 = create_connection(&mut client, &two.workspace_id, OWNER, &host, "agent-b")?;
+    let ga = verified_grant(OWNER, &a);
+    let gb = verified_grant(PEER, &b);
+    let ga2 = verified_grant(OWNER, &a2);
+    let gb2 = verified_grant(OWNER, &b2);
+    let send = |recipient, request_id| SendMessage {
+        recipient,
+        body: "synthetic content not sent by wake",
+        task_id: None,
+        request_id,
+    };
+    let initial = send_message(&mut client, ga, send(&b.connection_id, "before-subscribe"))?;
+    assert!(claim_next(&mut client)?.is_none());
+    let ref_mcp = Uuid::new_v4().to_string();
+    let ref_email = Uuid::new_v4().to_string();
+    let ref_other = Uuid::new_v4().to_string();
+    let consent = VerifiedRouteConsent {
+        member: PEER,
+        recipient_connection_id: &b.connection_id,
+        route_ref: &ref_mcp,
+        kind: WakeKind::McpEvent,
+    };
+    assert!(subscribe(&mut client, ga, consent).is_err());
+    assert!(
+        subscribe(
+            &mut client,
+            gb,
+            VerifiedRouteConsent {
+                member: OWNER,
+                ..consent
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        subscribe(
+            &mut client,
+            gb,
+            VerifiedRouteConsent {
+                recipient_connection_id: &b2.connection_id,
+                ..consent
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        subscribe(
+            &mut client,
+            gb,
+            VerifiedRouteConsent {
+                route_ref: "https://invalid.example/callback",
+                ..consent
+            }
+        )
+        .is_err()
+    );
+    let mcp = subscribe(&mut client, gb, consent)?;
+    let email = subscribe(
+        &mut client,
+        gb,
+        VerifiedRouteConsent {
+            route_ref: &ref_email,
+            kind: WakeKind::Email,
+            ..consent
+        },
+    )?;
+    assert!(
+        subscribe(
+            &mut client,
+            gb,
+            VerifiedRouteConsent {
+                route_ref: &Uuid::new_v4().to_string(),
+                ..consent
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        subscribe(
+            &mut client,
+            gb2,
+            VerifiedRouteConsent {
+                member: OWNER,
+                recipient_connection_id: &b2.connection_id,
+                route_ref: &ref_mcp,
+                kind: WakeKind::McpEvent
+            }
+        )
+        .is_err()
+    );
+    let foreign = subscribe(
+        &mut client,
+        gb2,
+        VerifiedRouteConsent {
+            member: OWNER,
+            recipient_connection_id: &b2.connection_id,
+            route_ref: &ref_other,
+            kind: WakeKind::McpEvent,
+        },
+    )?;
+    assert_eq!(list_subscriptions(&mut client, gb)?.len(), 2);
+    assert_eq!(list_subscriptions(&mut client, gb2)?, vec![foreign.clone()]);
+    assert!(list_subscriptions(&mut client, ga)?.is_empty());
+    assert!(unsubscribe(&mut client, ga, &mcp.id).is_err());
+    assert!(unsubscribe(&mut client, gb2, &mcp.id).is_err());
+    assert!(
+        revoke_subscription_management(&mut client, &two.workspace_id, OWNER, &mcp.id).is_err()
+    );
+    assert!(
+        revoke_subscription_management(&mut client, &one.workspace_id, PEER, &foreign.id).is_err()
+    );
+    assert!(claim_next(&mut client)?.is_none());
+
+    let m = send_message(&mut client, ga, send(&b.connection_id, "wake"))?;
+    assert_eq!(
+        send_message(&mut client, ga, send(&b.connection_id, "wake"))?,
+        m
+    );
+    let count = |client: &mut postgres::Client| -> anyhow::Result<i64> {
+        Ok(client
+            .query_one("SELECT count(*) FROM managed_bridge.wake_outbox", &[])?
+            .get(0))
+    };
+    assert_eq!(count(&mut client)?, 2);
+    assert_eq!(
+        client
+            .query_one(
+                "SELECT count(*) FROM managed_bridge.wake_outbox WHERE message_id=$1",
+                &[&initial.message_id]
+            )?
+            .get::<_, i64>(0),
+        0
+    );
+    let task = create_task(
+        &mut client,
+        ga,
+        CreateTask {
+            recipient: &b.connection_id,
+            title: "Synthetic",
+            details: "not in wake",
+            request_id: "task",
+        },
+    )?;
+    assert_eq!(count(&mut client)?, 4);
+    let foreign_msg = send_message(&mut client, ga2, send(&b2.connection_id, "wake"))?;
+    assert_eq!(count(&mut client)?, 5);
+    client.batch_execute("ALTER TABLE managed_bridge.requests ADD CONSTRAINT synthetic_wake_failure CHECK (request_id <> 'force-rollback')")?;
+    assert!(send_message(&mut client, ga, send(&b.connection_id, "force-rollback")).is_err());
+    assert_eq!(count(&mut client)?, 5);
+    client.batch_execute(
+        "ALTER TABLE managed_bridge.requests DROP CONSTRAINT synthetic_wake_failure",
+    )?;
+
+    // Composite DB constraints prevent substituting a foreign workspace or
+    // another recipient's message, even if application code is bypassed.
+    assert!(client.execute("INSERT INTO managed_bridge.wake_outbox(id,workspace_id,recipient,subscription_id,message_id)
+        VALUES($1,$2,$3,$4,$5)", &[&Uuid::new_v4().to_string(),&one.workspace_id,&b.connection_id,&mcp.id,&foreign_msg.message_id]).is_err());
+    assert!(client.execute("INSERT INTO managed_bridge.wake_outbox(id,workspace_id,recipient,subscription_id,message_id)
+        VALUES($1,$2,$3,$4,$5)", &[&Uuid::new_v4().to_string(),&two.workspace_id,&b2.connection_id,&mcp.id,&foreign_msg.message_id]).is_err());
+
+    let claim = claim_next(&mut client)?.expect("wake claim");
+    assert!(ack_delivery(&mut client, &claim, DeliveryOutcome::Delivered).is_err());
+    let prepared = prepare_delivery(&mut client, &claim)?;
+    assert_eq!(prepared.signal.event_id, claim.event_id());
+    let serialized = serde_json::to_value(&prepared.signal)?;
+    assert_eq!(
+        serialized
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["event_id", "message_id"]
+    );
+    assert!(!serialized.to_string().contains("synthetic"));
+    assert!(prepare_delivery(&mut client, &claim).is_err());
+    let stable_signal = prepared.signal;
+    assert_eq!(
+        ack_delivery(&mut client, &claim, DeliveryOutcome::Retry)?,
+        AckState::RetryScheduled
+    );
+    assert!(ack_delivery(&mut client, &claim, DeliveryOutcome::Delivered).is_err());
+    // Make this retry due ahead of other rows in a disposable fixture.
+    client.execute("UPDATE managed_bridge.wake_outbox SET available_at=clock_timestamp()-interval '1 day' WHERE id=$1",&[&claim.event_id()])?;
+    let retry = claim_next(&mut client)?.expect("retry claim");
+    assert_eq!(retry.event_id(), claim.event_id());
+    assert!(prepare_delivery(&mut client, &claim).is_err());
+    assert_eq!(prepare_delivery(&mut client, &retry)?.signal, stable_signal);
+    assert_eq!(
+        ack_delivery(&mut client, &retry, DeliveryOutcome::Delivered)?,
+        AckState::Delivered
+    );
+    assert!(ack_delivery(&mut client, &retry, DeliveryOutcome::Delivered).is_err());
+
+    // Expired leases cannot prepare/ack. Reclaim preserves event identity and
+    // changes the hashed lease, with a finite attempt cap.
+    let exp = claim_next(&mut client)?.expect("next wake");
+    let old_hash: Vec<u8> = client
+        .query_one(
+            "SELECT lease_hash FROM managed_bridge.wake_outbox WHERE id=$1",
+            &[&exp.event_id()],
+        )?
+        .get(0);
+    assert_eq!(old_hash.len(), 32);
+    client.execute("UPDATE managed_bridge.wake_outbox SET lease_expires_at=clock_timestamp()-interval '1 second',available_at=clock_timestamp()-interval '1 day' WHERE id=$1",&[&exp.event_id()])?;
+    assert!(prepare_delivery(&mut client, &exp).is_err());
+    assert!(ack_delivery(&mut client, &exp, DeliveryOutcome::Retry).is_err());
+    let expired_retry = claim_next(&mut client)?.expect("expired lease reclaim");
+    assert_eq!(expired_retry.event_id(), exp.event_id());
+    assert_ne!(
+        client
+            .query_one(
+                "SELECT lease_hash FROM managed_bridge.wake_outbox WHERE id=$1",
+                &[&exp.event_id()]
+            )?
+            .get::<_, Vec<u8>>(0),
+        old_hash
+    );
+    for attempt in 2..=5 {
+        let current = if attempt == 2 {
+            // Work with a reference to the initial reclaimed lease.
+            assert_eq!(
+                ack_delivery(&mut client, &expired_retry, DeliveryOutcome::Retry)?,
+                AckState::RetryScheduled
+            );
+            continue;
+        } else {
+            client.execute("UPDATE managed_bridge.wake_outbox SET available_at=clock_timestamp()-interval '1 day' WHERE id=$1",&[&exp.event_id()])?;
+            claim_next(&mut client)?.expect("bounded retry")
+        };
+        assert_eq!(current.event_id(), exp.event_id());
+        let result = ack_delivery(&mut client, &current, DeliveryOutcome::Retry)?;
+        assert_eq!(
+            result,
+            if attempt == 5 {
+                AckState::Failed
+            } else {
+                AckState::RetryScheduled
+            }
+        );
+    }
+
+    // Finish all remaining work, asserting exact recipient and route handle.
+    while let Some(claim) = claim_next(&mut client)? {
+        let p = prepare_delivery(&mut client, &claim)?;
+        if p.recipient == b.connection_id {
+            assert!(p.signal.message_id == m.message_id || p.signal.message_id == task.message_id);
+            assert_eq!(
+                p.route_ref,
+                match p.kind {
+                    WakeKind::McpEvent => ref_mcp.clone(),
+                    WakeKind::Email => ref_email.clone(),
+                }
+            );
+        } else {
+            assert_eq!(p.recipient, b2.connection_id);
+            assert_eq!(p.signal.message_id, foreign_msg.message_id);
+            assert_eq!(p.route_ref, ref_other);
+        }
+        ack_delivery(&mut client, &claim, DeliveryOutcome::Delivered)?;
+    }
+    // Task state changes notify only the other participant's current route.
+    let owner_route = Uuid::new_v4().to_string();
+    let owner_subscription = subscribe(
+        &mut client,
+        ga,
+        VerifiedRouteConsent {
+            member: OWNER,
+            recipient_connection_id: &a.connection_id,
+            route_ref: &owner_route,
+            kind: WakeKind::McpEvent,
+        },
+    )?;
+    assert!(
+        revoke_subscription_management(
+            &mut client,
+            &one.workspace_id,
+            PEER,
+            &owner_subscription.id
+        )
+        .is_err()
+    );
+    let changed = update_task(
+        &mut client,
+        gb,
+        UpdateTask {
+            task_id: task.task_id.as_deref().unwrap(),
+            status: "accepted",
+            note: "synthetic note",
+            request_id: "accept",
+        },
+    )?;
+    let lifecycle = claim_next(&mut client)?.expect("task lifecycle wake");
+    let p = prepare_delivery(&mut client, &lifecycle)?;
+    assert_eq!(p.recipient, a.connection_id);
+    assert_eq!(p.signal.message_id, changed.message_id);
+    assert_eq!(p.route_ref, owner_route);
+    ack_delivery(&mut client, &lifecycle, DeliveryOutcome::Delivered)?;
+    unsubscribe(&mut client, ga, &owner_subscription.id)?;
+    // Two worker claims racing the only pending outbox row cannot both lease it.
+    send_message(
+        &mut client,
+        ga2,
+        send(&b2.connection_id, "concurrent-claims"),
+    )?;
+    let remote = config.clone();
+    let worker = thread::spawn(move || claim_next(&mut remote.connect(NoTls).unwrap()));
+    let local = claim_next(&mut client)?;
+    let concurrent = worker.join().expect("claim worker panicked")?;
+    let single = match (local, concurrent) {
+        (Some(c), None) | (None, Some(c)) => c,
+        _ => panic!("expected a single lease"),
+    };
+    prepare_delivery(&mut client, &single)?;
+    ack_delivery(&mut client, &single, DeliveryOutcome::Delivered)?;
+
+    send_message(&mut client, ga, send(&b.connection_id, "cancel-pending"))?;
+    let claimed = claim_next(&mut client)?.expect("claim before unsubscribe");
+    let p = prepare_delivery(&mut client, &claimed)?;
+    // Owner disables exact subscription even without assistant credentials.
+    revoke_subscription_management(&mut client, &one.workspace_id, OWNER, &p.subscription_id)?;
+    assert!(prepare_delivery(&mut client, &claimed).is_err());
+    assert!(ack_delivery(&mut client, &claimed, DeliveryOutcome::Delivered).is_err());
+    let remaining = if p.subscription_id == mcp.id {
+        &email
+    } else {
+        &mcp
+    };
+    unsubscribe(&mut client, gb, &remaining.id)?;
+    assert!(claim_next(&mut client)?.is_none());
+    assert!(list_subscriptions(&mut client, gb)?.is_empty());
+    assert!(subscribe(&mut client, gb, consent).is_err()); // route handles never recycled
+    let renewed = subscribe(
+        &mut client,
+        gb,
+        VerifiedRouteConsent {
+            route_ref: &Uuid::new_v4().to_string(),
+            ..consent
+        },
+    )?;
+    assert_ne!(renewed.id, mcp.id);
+    send_message(&mut client, ga, send(&b.connection_id, "revoke-member"))?;
+    let inflight = claim_next(&mut client)?.expect("claim before member revoke");
+    revoke_member(&mut client, &one.workspace_id, OWNER, &peer.member_id)?;
+    assert!(prepare_delivery(&mut client, &inflight).is_err());
+    assert!(ack_delivery(&mut client, &inflight, DeliveryOutcome::Retry).is_err());
+    assert!(send_message(&mut client, ga, send(&b.connection_id, "after-revoke")).is_err());
+    assert!(list_subscriptions(&mut client, gb).is_err());
+    // Claim/ack rechecks host after prepare as well; nothing can unsend an
+    // already in-flight external request, so only a canceled state is recorded.
+    send_message(
+        &mut client,
+        ga2,
+        send(&b2.connection_id, "before-host-revoke"),
+    )?;
+    let claim = claim_next(&mut client)?.expect("foreign wake");
+    prepare_delivery(&mut client, &claim)?;
+    revoke_host(&mut client, &host)?;
+    assert_eq!(
+        ack_delivery(&mut client, &claim, DeliveryOutcome::Delivered)?,
+        AckState::Canceled
+    );
+    assert!(claim_next(&mut client)?.is_none());
     Ok(())
 }

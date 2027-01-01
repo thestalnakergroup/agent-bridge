@@ -238,12 +238,77 @@ from the current single-workspace tasks/messages tables.
 B3 does not expose REST/MCP/A2A, A2A external task/context identifiers, media,
 webhook subscriptions, event delivery, wake email, provider adapters, audit or
 billing. No event endpoint exists in managed mode; existing single-workspace
-MCP Events/email workers are not tenant-safe substitutes. B4 must establish
-workspace + receiving-connection scope for subscriptions, callbacks, outbox
-rows, attempts, deduplication, cursor and host/membership/connection revocation;
-use content-free signals and validate current authority immediately before
-delivery, with retry/disablement tests. A later runtime must integrate an actual
+MCP Events/email workers are not tenant-safe substitutes. B4 stages workspace + receiving-connection scope for subscriptions, outbox,
+attempts, deduplication and host/membership/connection revocation using
+content-free signals; the actual callback/SES integration and security gates
+remain pending. A later runtime must integrate an actual
 verified grant issuer/server-side selector, separate management sessions from
 assistant grants, expose only scoped operations without fallback to legacy
 storage, and exercise REST/MCP/A2A transport contracts and replay boundaries.
 The isolated B3 schema still has no importer or production upgrade path.
+
+
+## B4. Offline wake subscription and delivery outbox (implemented; no sender)
+
+The staged `agent_bridge::managed_wakes` library adds one active MCP-event and
+one active email wake route per connection, exact recipient-owned subscriptions,
+and a durable delivery row per (workspace, connection, subscription, inbound
+message). Task-created and lifecycle messages use the same atomic enqueue as
+ordinary messages. There is no historical backfill on subscribe, no second
+wake for an idempotency replay, and no delivery when the write rolls back.
+
+- The prospective UI/host integration must verify route possession and
+  independently authenticated consent by the human member specifically for the
+  destination, kind and receiving connection. The staged API accepts only a
+  trusted verified consent context plus that exact active connection grant.
+  This is NOT a verifier: no caller may manufacture that context from request
+  fields. The operator-protected route store must mint an opaque UUID handle,
+  bind it to the exact tenant/connection/kind, and manage actual addresses,
+  signed callback URLs, signing secrets and verification metadata separately.
+  The managed DB stores only the immutable handle, never raw addresses, URLs,
+  client secrets or webhook signing keys. No route handle appears in user
+  subscription metadata or outgoing wake payload.
+- Unsubscribe is limited to the resolved connection; an independently
+  authenticated active member responsible for that connection, or workspace
+  owner, may disable its route from the management layer without relying on
+  an assistant's connector. Disablement cancels pending/leased rows under the
+  workspace lock and prevents reusing the prior route handle. Revoked member,
+  connection or host rows are also denied at claim, prepare and acknowledgment.
+  Recipient and subscription foreign keys prevent substituting foreign
+  workspace/recipient/message IDs. An inactive route cannot dispatch even if
+  a queued row has not yet been cleaned up.
+- A private scheduler/worker leases a due outbox row using its authoritative
+  recipient; ordinary assistants have no worker APIs. One current 30-second
+  lease is represented by a cryptographically random token hashed at rest.
+  Competing workers cannot both lease the same row. Preparing a delivery
+  rechecks current lease and recipient/route/subscription/host authority and
+  can occur once per lease. Ack rechecks again; expired/replaced/completed lease
+  tokens cannot acknowledge. Retry attempts are limited to five, with
+  internal exponential backoff, stable event ID and no re-enqueue on replay.
+  The only serialized payload is event ID and message ID, never message text,
+  task title, account or routing information.
+- No database transaction is held across external I/O. Consequently revocation
+  after the final preparation check can race an already in-flight send; no
+  system can retract a delivered email or callback. Future worker must recheck
+  as late as possible, resolve the protected route against the exact verified
+  recipient, use stable event IDs and provider-supported deduplication, and
+  never treat a wake as authorization to read content. Managed read paths still
+  deny revoked connections. A timed-out request may already have reached the
+  destination: delivery is at-least-once, not exactly-once.
+
+### Remaining delivery/transport gates
+
+Before enabling any actual delivery, implement a protected route-secret store
+and rotation/revocation, verify exact supported MCP event protocol callback and
+signature challenge, validate HTTPS/DNS and pinned public address on each
+request including redirects (reject private, loopback, link-local and metadata
+destinations, DNS rebinding and arbitrary egress), and test recipient/provider
+idempotency. Email needs a verified recipient address/consent, authorized sender,
+provider sandbox and bounded suppression/rate controls; a wake email cannot
+contain conversation content. A worker needs independent tightly scoped service
+credentials, per-tenant quotas/fairness, bounded timeouts/response size,
+lease-aware retry and cancellation, permanent failure handling, metrics and
+audit, retention/cleanup, and actual secure capability/host tests. The existing
+single-workspace MCP Events and SES workers are **not** connected to these
+managed records. No callback/email is sent by B4; there is still no managed
+runtime route or production importer.
