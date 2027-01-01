@@ -702,3 +702,38 @@ production managed-auth or no-secret-host release. A supported extension
 must still obtain verified provider contexts directly, perform independent
 consent, sign the exact immutable claims on code exchange/refresh, and pass
 the host-specific and production security gates above.
+
+### B9: disposable issuer SPI proof (two-stage, not host-ready)
+
+The opt-in workflow `Managed issuer SPI lab` builds a Keycloak 26.8.4 access-token mapper
+against pinned provider APIs, JDK 21 and Maven 3.9.11. Run only in an isolated Linux
+Docker/PG17 environment using `python3 deploy/probe_keycloak_issuer.py --confirm-disposable`
+after building the Maven JAR and `cargo build --locked --features managed-lab --bin agent-bridge-issuer-probe`.
+The mapper is not included in the production image. The local fixture service and
+consent browser are intentionally loopback-only and use no real users or hosts.
+
+The test host completes real authorization-code/S256 PKCE and validates the signed
+initial access token independently. It has no Bridge grant selectors and is **not**
+authorized to read/write managed data. The host backend (not the browser) holds that
+token and its verified issuer/subject/client/session context. It opens an explicit
+selection form with a server-side session, bound CSRF, and the B6 choice challenge;
+the browser sees the offered choices, not the access token, proof or client secret.
+B6 validates the choice and immutably binds the signed issuer session/client.
+On real provider refresh, the mapper uses Keycloak-internal client/user session
+context and asks the B6 backend to resolve that precise grant. The resulting
+`bridge_grant_id` and `bridge_connection_id` are signed by Keycloak, not the Bridge.
+No binding ever defaults to a workspace. A previously bound but revoked or mismatched
+session fails the mapper, and protected data rechecks its authority transactionally.
+
+The two-stage path is a **lab-only prototype**, not a provider authorization-time
+interceptor and not a complete host connector. Its authorization-transaction locator
+is a fixture ID, not a Keycloak authentication-session identifier. It proves the
+provider-signed session and original host-side verification, not that a third-party
+host can coordinate the enrollment-only token, browser consent and immediate refresh.
+The local HTTP service and test cookie are deliberately synthetic: a production
+deployment must replace them with authenticated, encrypted issuer service transport,
+secure browser sessions, a real account-first flow and fixed registered host integration.
+Before rollout, the normal person must see only one guided sign-in/consent experience;
+the host must automatically refresh after consent before data access, without manual
+client IDs, secret entry or reconnect. Prove that on each actual supported host.
+Do not configure/install this JAR in existing Keycloak or migrate pilot data.

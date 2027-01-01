@@ -1,0 +1,62 @@
+name: Managed issuer SPI lab
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'lab/keycloak-issuer/**'
+      - 'lab/issuer_probe.rs'
+      - 'deploy/probe_keycloak_issuer.py'
+      - 'deploy/probe_keycloak_sessions.py'
+      - '.github/workflows/managed-issuer-spi.yml'
+permissions:
+  contents: read
+jobs:
+  disposable-issuer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17-bookworm@sha256:b05ed042e6779f57c6a9b67eb475035c254a7ac8b6dfb1280491aa5bd83da3b8
+        env:
+          POSTGRES_USER: bridge_test
+          POSTGRES_PASSWORD: bridge_test
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U bridge_test -d postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      BRIDGE_TEST_DATABASE_URL: postgresql://bridge_test:bridge_test@127.0.0.1:5432/postgres?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.101.0'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21.0.9+10'
+      - name: Install pinned Maven
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          base=https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.9.11
+          file=apache-maven-3.9.11-bin.tar.gz
+          curl --fail --silent --show-error "$base/$file" -o "$file"
+          curl --fail --silent --show-error "$base/$file.sha512" -o "$file.sha512"
+          printf '%s  %s\n' "$(cat "$file.sha512")" "$file" | sha512sum -c -
+          tar -xzf "$file"
+          echo "$RUNNER_TEMP/apache-maven-3.9.11/bin" >> "$GITHUB_PATH"
+      - run: pip install -r requirements-test.txt
+      - name: Compile pinned Keycloak provider and Rust fixture
+        run: |
+          mvn -B -f lab/keycloak-issuer/pom.xml package
+          cargo build --locked --features managed-lab --bin agent-bridge-issuer-probe
+      - name: Actual provider OAuth, binding and refresh test
+        run: python3 deploy/probe_keycloak_issuer.py --confirm-disposable

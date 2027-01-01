@@ -40,3 +40,8 @@ uuid = { version = "1", features = ["v4"] }
 name = "agent-bridge-managed-lab"
 path = "src/bin/agent-bridge-managed-lab.rs"
 required-features = ["managed-lab"]
+
+[[bin]]
+name = "agent-bridge-issuer-probe"
+path = "lab/issuer_probe.rs"
+required-features = ["managed-lab"]
