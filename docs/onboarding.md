@@ -652,6 +652,11 @@ The Python code follows only the local realm and inspects, never fetches,
 the synthetic host redirect. No production realm or credential is read;
 the container and certificates are destroyed at exit. The stock container
 already packages its Java runtime; no custom JDK/Maven provider build is used.
+The synthetic fixed client explicitly configures the built-in authenticated
+subject and resource audience mappers and a fixed client-id claim for that
+one registered client (the signed actual authorized party must agree).
+This avoids relying on implicit built-in scopes in an imported realm.
+
 
 Run against the same disposable PG17 fixture from the lab test (Docker and
 OpenSSL required):

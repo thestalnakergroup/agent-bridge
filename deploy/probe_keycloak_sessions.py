@@ -209,15 +209,20 @@ def verify_access(token, keys, issuer):
     audience=payload.get("aud")
     audience=[audience] if isinstance(audience,str) else audience
     now=int(time.time())
-    check(payload.get("iss")==issuer and isinstance(payload.get("sub"),str) and payload["sub"]
-          and isinstance(payload.get("sid"),str) and payload["sid"]
-          and isinstance(audience,list) and RESOURCE in audience
-          and payload.get("client_id",payload.get("azp"))==CLIENT
-          and payload.get("azp",CLIENT)==CLIENT
-          and isinstance(payload.get("iat"),int) and isinstance(payload.get("exp"),int)
-          and payload["iat"]<=now<payload["exp"] and payload["exp"]-payload["iat"]<=300
-          and "bridge:access" in payload.get("scope","").split(),
-          "signed issuer/subject/session/client/resource/time/scope incompatible")
+    checks={
+        "issuer":payload.get("iss")==issuer,
+        "subject":isinstance(payload.get("sub"),str) and bool(payload["sub"]),
+        "sid":isinstance(payload.get("sid"),str) and bool(payload["sid"]),
+        "resource":isinstance(audience,list) and RESOURCE in audience,
+        "client":payload.get("client_id",payload.get("azp"))==CLIENT,
+        "actual_authorized_party":payload.get("azp")==CLIENT,
+        "time":isinstance(payload.get("iat"),int) and isinstance(payload.get("exp"),int)
+            and payload["iat"]<=now<payload["exp"] and payload["exp"]-payload["iat"]<=300,
+        "scope":isinstance(payload.get("scope"),str) and "bridge:access" in payload["scope"].split(),
+    }
+    if not all(checks.values()):
+        print("Signed provider profile checks (booleans only): "+json.dumps(checks,sort_keys=True),flush=True)
+        raise ProbeFailure("signed issuer/subject/session/client/resource/time/scope incompatible")
     profile={"at_jwt":header.get("typ","").lower() in ("at+jwt","application/at+jwt"),
              "exact_audience":audience==[RESOURCE],
              "client_id_claim":payload.get("client_id")==CLIENT}
@@ -237,6 +242,22 @@ def config_realm(password):
     # Keep the provider's built-in subject/auth-time protocol mappers, not a
     # custom user profile mapper or synthetic connection/grant claim.
     probe["defaultClientScopes"]=["basic",SCOPE]
+    # Imported realms may lack the generated basic subject mapper, and
+    # resource-indicator scope filtering can exclude a scope-only mapper.
+    # Configure the provider's built-ins directly on this ONE synthetic
+    # registered OAuth client. No user attribute/session selector mapping.
+    probe["protocolMappers"]=[
+        {"name":"probe-authenticated-subject","protocol":"openid-connect","protocolMapper":"oidc-sub-mapper",
+         "config":{"access.token.claim":"true","introspection.token.claim":"true"}},
+        {"name":"probe-resource-audience","protocol":"openid-connect","protocolMapper":"oidc-audience-mapper",
+         "config":{"included.client.audience":RESOURCE,"access.token.claim":"true","id.token.claim":"false"}},
+        {"name":"probe-fixed-client-id","protocol":"openid-connect","protocolMapper":"oidc-hardcoded-claim-mapper",
+         "config":{"claim.name":"client_id","claim.value":CLIENT,"jsonType.label":"String",
+                   "access.token.claim":"true","id.token.claim":"false","userinfo.token.claim":"false"}},
+    ]
+    # Keep below the verifier's maximum even at a second-boundary rounding.
+    probe["attributes"]["access.token.lifespan"]="240"
+    config["accessTokenLifespan"]=240
     return config
 
 
