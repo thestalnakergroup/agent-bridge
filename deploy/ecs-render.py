@@ -33,6 +33,18 @@ def render(env):
     image = v["APP_IMAGE"].split(".")
     if role[1] != secret[1] or role[4] != secret[4] or role[4] != image[0] or secret[3] != v["AWS_REGION"] or image[3] != v["AWS_REGION"]:
         raise ValueError("Execution role, image and secret must share the selected region/account")
+    # Optional application task role is separate from the credential/init
+    # execution role. Enabled email sends require the narrow task role.
+    task_role = env.get("TASK_ROLE_ARN") or ""
+    if task_role:
+        task_role = checked({"TASK_ROLE_ARN": task_role}, "TASK_ROLE_ARN", rf"arn:{PARTITION}:iam::\d{{12}}:role/[a-zA-Z0-9+=,.@_/-]+")
+        task_parts = task_role.split(":")
+        if task_parts[1] != role[1] or task_parts[4] != role[4] or task_role == v["EXECUTION_ROLE_ARN"]:
+            raise ValueError("Task role must be a separate IAM role in the selected account")
+    events_enabled = checked({"BRIDGE_EVENTS_ENABLED": env.get("BRIDGE_EVENTS_ENABLED") or "false"}, "BRIDGE_EVENTS_ENABLED", r"true|false")
+    email_enabled = checked({"BRIDGE_EMAIL_WAKE_ENABLED": env.get("BRIDGE_EMAIL_WAKE_ENABLED") or "false"}, "BRIDGE_EMAIL_WAKE_ENABLED", r"true|false")
+    if email_enabled == "true" and not task_role:
+        raise ValueError("Email wake requires a separate TASK_ROLE_ARN")
     v["LOG_GROUP"] = checked(env, "LOG_GROUP", r"/[a-zA-Z0-9._/#-]+", "/aws/ecs/agent-bridge")
     v["DB_HOST"] = checked(env, "DB_HOST", HOST)
     if not v["DB_HOST"].endswith((".rds.amazonaws.com", ".rds.amazonaws.com.cn")):
@@ -62,6 +74,14 @@ def render(env):
 
     out = replace(json.loads((ROOT / "ecs-task-definition.json").read_text()))
     init, app, _ = out["containerDefinitions"]
+    if task_role:
+        out["taskRoleArn"] = task_role
+    app["environment"].extend([
+        {"name": "BRIDGE_EVENTS_ENABLED", "value": events_enabled},
+        {"name": "BRIDGE_EMAIL_WAKE_ENABLED", "value": email_enabled},
+    ])
+    if email_enabled == "true":
+        app.setdefault("secrets", []).append({"name": "BRIDGE_EMAIL_WAKE_CONFIG", "valueFrom": v["RUNTIME_SECRET_ARN"] + ":email_wake_config::"})
     if v["AUTH_MODE"] == "mixed":
         init["secrets"].append({"name": "TOKENS_VALUE", "valueFrom": v["RUNTIME_SECRET_ARN"] + ":tokens::"})
         app["environment"].append({"name": "BRIDGE_TOKENS_FILE", "value": "/run/bridge-secrets/tokens.json"})
