@@ -31,26 +31,84 @@ fn tools() -> Result<Vec<Tool>> {
     let empty = json!({"type":"object","properties":{},"additionalProperties":false});
     let limit = json!({"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false});
     let specs = [
-        ("whoami", "Current authenticated assistant connection", empty, true),
-        ("list_peers", "List authorized workspace assistant connections", limit.clone(), true),
-        ("read_inbox", "Read your own workspace inbox", json!({"type":"object","properties":{"after":{"type":["object","null"],"properties":{"recipient":{"type":"string"},"seq":{"type":"integer"}},"required":["recipient","seq"],"additionalProperties":false},"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false}), true),
-        ("send_message", "Send an approved message to a workspace connection", json!({"type":"object","properties":{"recipient":{"type":"string"},"body":{"type":"string"},"task_id":{"type":["string","null"]},"request_id":{"type":"string"}},"required":["recipient","body","request_id"],"additionalProperties":false}), false),
-        ("create_task", "Request an approved shared workspace task", json!({"type":"object","properties":{"recipient":{"type":"string"},"title":{"type":"string"},"details":{"type":"string"},"request_id":{"type":"string"}},"required":["recipient","title","details","request_id"],"additionalProperties":false}), false),
-        ("update_task", "Update your authorized task lifecycle", json!({"type":"object","properties":{"task_id":{"type":"string"},"status":{"type":"string"},"note":{"type":"string"},"request_id":{"type":"string"}},"required":["task_id","status","note","request_id"],"additionalProperties":false}), false),
-        ("get_task", "Read an authorized workspace task", json!({"type":"object","properties":{"task_id":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["task_id"],"additionalProperties":false}), true),
-        ("list_tasks", "List your authorized workspace tasks", limit, true),
+        (
+            "whoami",
+            "Current authenticated assistant connection",
+            empty,
+            true,
+        ),
+        (
+            "list_peers",
+            "List authorized workspace assistant connections",
+            limit.clone(),
+            true,
+        ),
+        (
+            "read_inbox",
+            "Read your own workspace inbox",
+            json!({"type":"object","properties":{"after":{"type":["object","null"],"properties":{"recipient":{"type":"string"},"seq":{"type":"integer"}},"required":["recipient","seq"],"additionalProperties":false},"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false}),
+            true,
+        ),
+        (
+            "send_message",
+            "Send an approved message to a workspace connection",
+            json!({"type":"object","properties":{"recipient":{"type":"string"},"body":{"type":"string"},"task_id":{"type":["string","null"]},"request_id":{"type":"string"}},"required":["recipient","body","request_id"],"additionalProperties":false}),
+            false,
+        ),
+        (
+            "create_task",
+            "Request an approved shared workspace task",
+            json!({"type":"object","properties":{"recipient":{"type":"string"},"title":{"type":"string"},"details":{"type":"string"},"request_id":{"type":"string"}},"required":["recipient","title","details","request_id"],"additionalProperties":false}),
+            false,
+        ),
+        (
+            "update_task",
+            "Update your authorized task lifecycle",
+            json!({"type":"object","properties":{"task_id":{"type":"string"},"status":{"type":"string"},"note":{"type":"string"},"request_id":{"type":"string"}},"required":["task_id","status","note","request_id"],"additionalProperties":false}),
+            false,
+        ),
+        (
+            "get_task",
+            "Read an authorized workspace task",
+            json!({"type":"object","properties":{"task_id":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["task_id"],"additionalProperties":false}),
+            true,
+        ),
+        (
+            "list_tasks",
+            "List your authorized workspace tasks",
+            limit,
+            true,
+        ),
     ];
-    specs.into_iter().map(|(name, description, schema, read)| {
-        let schema = schema.as_object().ok_or_else(|| anyhow!("lab schema unavailable"))?.clone();
-        let output = json!({"type":"object","additionalProperties":true});
-        let output = output.as_object().ok_or_else(|| anyhow!("lab schema unavailable"))?.clone();
-        let meta = json!({"securitySchemes":[{"type":"oauth2","scopes":["bridge:access"]}]});
-        let meta = meta.as_object().ok_or_else(|| anyhow!("lab schema unavailable"))?.clone();
-        Ok(Tool::new(name.to_owned(), description.to_owned(), schema)
-            .with_annotations(ToolAnnotations::from_raw(None, Some(read), Some(false), Some(true), Some(!read)))
-            .with_raw_output_schema(Arc::new(output))
-            .with_meta(MetaObject(meta)))
-    }).collect()
+    specs
+        .into_iter()
+        .map(|(name, description, schema, read)| {
+            let schema = schema
+                .as_object()
+                .ok_or_else(|| anyhow!("lab schema unavailable"))?
+                .clone();
+            let output = json!({"type":"object","additionalProperties":true});
+            let output = output
+                .as_object()
+                .ok_or_else(|| anyhow!("lab schema unavailable"))?
+                .clone();
+            let meta = json!({"securitySchemes":[{"type":"oauth2","scopes":["bridge:access"]}]});
+            let meta = meta
+                .as_object()
+                .ok_or_else(|| anyhow!("lab schema unavailable"))?
+                .clone();
+            Ok(Tool::new(name.to_owned(), description.to_owned(), schema)
+                .with_annotations(ToolAnnotations::from_raw(
+                    None,
+                    Some(read),
+                    Some(false),
+                    Some(true),
+                    Some(!read),
+                ))
+                .with_raw_output_schema(Arc::new(output))
+                .with_meta(MetaObject(meta)))
+        })
+        .collect()
 }
 
 #[derive(Clone)]
@@ -121,11 +179,7 @@ impl ServerHandler for ManagedServer {
     }
 }
 
-async fn authenticate(
-    State(state): State<LabState>,
-    mut request: Request,
-    next: Next,
-) -> Response {
+async fn authenticate(State(state): State<LabState>, mut request: Request, next: Next) -> Response {
     if !local_headers(request.headers(), &state.expected_host) {
         return denied(StatusCode::FORBIDDEN);
     }
@@ -158,13 +212,19 @@ async fn authenticate(
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         db.batch_execute("SET statement_timeout='5s'; SET lock_timeout='4s'")
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let mut tx = db.transaction().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let mut tx = db
+            .transaction()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         resolve_connection(&mut tx, access.grant()).map_err(|_| StatusCode::UNAUTHORIZED)?;
         tx.commit().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        Ok::<_,StatusCode>(Arc::new(access))
-    }).await;
+        Ok::<_, StatusCode>(Arc::new(access))
+    })
+    .await;
     match verified {
-        Ok(Ok(access)) => { request.extensions_mut().insert(access); next.run(request).await }
+        Ok(Ok(access)) => {
+            request.extensions_mut().insert(access);
+            next.run(request).await
+        }
         Ok(Err(StatusCode::UNAUTHORIZED)) => unauthorized(),
         Ok(Err(code)) => denied(code),
         Err(_) => denied(StatusCode::SERVICE_UNAVAILABLE),
@@ -172,13 +232,19 @@ async fn authenticate(
 }
 
 fn unauthorized() -> Response {
-    let mut response=denied(StatusCode::UNAUTHORIZED);
-    response.headers_mut().insert(header::WWW_AUTHENTICATE, axum::http::HeaderValue::from_static("Bearer"));
+    let mut response = denied(StatusCode::UNAUTHORIZED);
+    response.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        axum::http::HeaderValue::from_static("Bearer"),
+    );
     response
 }
 
 pub(super) fn router(state: LabState) -> Result<Router> {
-    let server = ManagedServer {state:state.clone(),tools:Arc::new(tools()?)};
+    let server = ManagedServer {
+        state: state.clone(),
+        tools: Arc::new(tools()?),
+    };
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_allowed_hosts([state.expected_host.clone()])
