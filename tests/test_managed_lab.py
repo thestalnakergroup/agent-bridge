@@ -5,6 +5,7 @@ Never use a production issuer, credentials, managed database, or listener.
 import json
 import hashlib
 import os
+import re
 from pathlib import Path
 import secrets
 import subprocess
@@ -107,11 +108,27 @@ class ManagedLab(unittest.TestCase):
         jwks = Path(self.temp.name)/"jwks.json"
         jwks.write_text(json.dumps({"keys":[jwk_for(self.signer)]}))
         jwks.chmod(0o600)
+        # Trusted independent synthetic provider sessions. The browser never
+        # supplies issuer, subject, OAuth host, PKCE context or session IDs.
+        self.ui_codes={label:secrets.token_hex(32) for label in ("owner","guest","intruder")}
+        fixtures=[]
+        for label,proof in self.ui_codes.items():
+            fixtures.append({"code_hash":hashlib.sha256(proof.encode()).hexdigest(),
+                "subject":"lab-"+label,"display_name":"Lab "+label,
+                "client_id":CLIENT,"redirect_uri":"https://host.example.invalid/callback",
+                "authorization_session_id":str(uuid4()),"provider_session_id":str(uuid4()),
+                "pkce_s256_challenge":b64url(secrets.token_bytes(32))})
+        ui_file=Path(self.temp.name)/"ui-fixtures.json"
+        ui_file.write_text(json.dumps(fixtures))
+        ui_file.chmod(0o600)
+
         self.port = allocate_port()
         self.base = f"http://127.0.0.1:{self.port}"
         self.env = {k:v for k,v in os.environ.items() if k in ("PATH","LD_LIBRARY_PATH","TZ","LANG","LC_ALL")}
         self.env.update({
             "BRIDGE_MANAGED_LAB_ENABLE":"true",
+            "BRIDGE_MANAGED_LAB_UI_ENABLE":"true",
+            "BRIDGE_MANAGED_LAB_UI_FIXTURES":str(ui_file),
             "BRIDGE_MANAGED_LAB_ISSUER":ISS,
             "BRIDGE_MANAGED_LAB_RESOURCE":RESOURCE,
             "BRIDGE_MANAGED_LAB_CLIENTS":CLIENT+","+OTHER_CLIENT,
@@ -290,6 +307,74 @@ class ManagedLab(unittest.TestCase):
             db.commit()
             self.assertEqual(future.result(timeout=5).status_code,403)
         self.assertEqual(self.post("whoami",token).status_code,401)
+
+    def test_synthetic_browser_account_first_onboarding(self):
+        owner=httpx.Client(trust_env=False,timeout=10,follow_redirects=True)
+        guest=httpx.Client(trust_env=False,timeout=10,follow_redirects=True)
+        intruder=httpx.Client(trust_env=False,timeout=10,follow_redirects=True)
+        for browser in (owner,guest,intruder):
+            self.addCleanup(browser.close)
+        url=self.base+"/onboarding"
+        origin={"Origin":self.base}
+        def page(browser):
+            response=browser.get(url)
+            self.assertEqual(response.status_code,200)
+            self.assertEqual(response.headers["Cache-Control"],"no-store")
+            self.assertIn("Synthetic onboarding lab",response.text)
+            return response.text
+        def login(browser,label):
+            r=browser.post(url+"/sign-in",headers=origin,data={"code":self.ui_codes[label]})
+            self.assertEqual(r.status_code,200)
+            self.assertIn("Signed in as <strong>Lab "+label,r.text)
+        def csrf(text):
+            return re.search(r'name="csrf" value="([0-9a-f]{64})"',text).group(1)
+        def post(browser,action,**fields):
+            r=browser.post(url+"/"+action,headers=origin,data={"csrf":csrf(page(browser)),**fields})
+            self.assertEqual(r.status_code,200)
+            return r.text
+        self.assertIn("One-time synthetic sign-in proof",page(owner))
+        self.assertEqual(owner.post(url+"/sign-in",headers={"Origin":"https://external.example.invalid"},data={"code":self.ui_codes["owner"]}).status_code,403)
+        login(owner,"owner")
+        login(guest,"guest")
+        login(intruder,"intruder")
+        self.assertEqual(intruder.post(url+"/sign-in",headers=origin,data={"code":self.ui_codes["owner"]}).status_code,401)
+        self.assertIn("No workspace yet",page(guest))
+        self.assertIn("Join a workspace before connecting",post(guest,"begin-consent"))
+        self.assertIn("Workspace created",post(owner,"create-workspace",alias="lab-family"))
+        owner_page=page(owner)
+        workspace=re.search(r"<option value='([0-9a-f-]{36})'>lab-family",owner_page).group(1)
+        # A forged CSRF, foreign origin, or raw subject parameter cannot create
+        # a workspace or substitute the independently authenticated identity.
+        self.assertEqual(guest.post(url+"/create-workspace",headers=origin,data={"csrf":csrf(owner_page),"alias":"bad"}).status_code,403)
+        self.assertIn("action was unavailable",post(guest,"create-workspace",alias="bad",subject="lab-owner"))
+        response=post(guest,"enrollment")
+        reference=re.search(r"Enrollment reference: ([0-9a-f]{64})",response).group(1)
+        self.assertIn("Review recipient: <strong>Lab guest",post(owner,"lookup-enrollment",reference=reference))
+        # An owner must explicitly review/confirm; only a bound recipient can redeem.
+        response=post(owner,"issue-invite",workspace=workspace,alias="collaborator")
+        invitation=re.search(r"Invitation code: ([0-9a-f]{64})",response).group(1)
+        self.assertIn("action was unavailable",post(intruder,"accept-invite",invite=invitation))
+        self.assertIn("Invitation accepted",post(guest,"accept-invite",invite=invitation))
+        self.assertIn("Create your own connection",post(guest,"begin-consent"))
+        self.assertIn("Assistant connection created",post(guest,"create-connection",workspace=workspace,alias="guest-assistant"))
+        consent=post(guest,"begin-consent")
+        self.assertIn("Nothing is selected by default",consent)
+        self.assertIn("Approve selected connection",consent)
+        connection=re.search(r"<option value='([0-9a-f-]{36})'>guest-assistant",consent).group(1)
+        self.assertIn("action was unavailable",post(guest,"approve",connection=self.a2))
+        approved=post(guest,"approve",connection=connection)
+        self.assertIn("<strong>Approved:</strong> guest-assistant",approved)
+        self.assertIn("No OAuth token was issued",approved)
+        with psycopg.connect(self.dburl) as db:
+            count=db.execute("SELECT count(*) FROM managed_bridge.issuer_grants WHERE connection_id=%s AND revoked_at IS NULL",(connection,)).fetchone()[0]
+            self.assertEqual(count,1)
+        self.assertIn("Disconnected. To reconnect",post(guest,"disconnect"))
+        with psycopg.connect(self.dburl) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM managed_bridge.issuer_grants WHERE connection_id=%s AND revoked_at IS NOT NULL",(connection,)).fetchone()[0],1)
+        self.assertNotIn("Approve selected connection",page(guest))
+        self.assertNotIn(invitation,self.logs.read_text())
+        self.assertNotIn(self.ui_codes["guest"],self.logs.read_text())
+        self.assertNotIn("name=\"client_secret\"",approved)
 
     def test_lab_configuration_refuses_production_like_settings(self):
         for changes in (

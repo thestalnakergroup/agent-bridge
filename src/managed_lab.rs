@@ -26,6 +26,7 @@ pub struct LabConfig {
     verifier: ManagedVerifier,
     database: Config,
     port: u16,
+    ui: Option<crate::managed_ui::UiConfig>,
 }
 
 fn setting(name: &str) -> Result<String> {
@@ -95,6 +96,16 @@ impl LabConfig {
             &clients,
             &read_jwks(&setting("BRIDGE_MANAGED_LAB_JWKS")?)?,
         )?;
+        let ui = match env::var("BRIDGE_MANAGED_LAB_UI_ENABLE").as_deref() {
+            Ok("true") => Some(crate::managed_ui::UiConfig::load(
+                &read_jwks(&setting("BRIDGE_MANAGED_LAB_UI_FIXTURES")?)?,
+                &issuer,
+                &resource,
+                &clients,
+            )?),
+            Ok("false") | Err(_) => None,
+            _ => anyhow::bail!("invalid lab UI setting"),
+        };
         let database = database_config(&setting("BRIDGE_MANAGED_LAB_DB_URL")?)?;
         let port = setting("BRIDGE_MANAGED_LAB_PORT")?
             .parse::<u16>()
@@ -114,6 +125,7 @@ impl LabConfig {
             verifier,
             database,
             port,
+            ui,
         })
     }
 
@@ -124,6 +136,9 @@ impl LabConfig {
         let listener = tokio::net::TcpListener::bind(address)
             .await
             .map_err(|_| anyhow!("lab listener unavailable"))?;
+        let ui = self.ui.map(|config| {
+            crate::managed_ui::router(config, self.database.clone(), address.to_string())
+        });
         let state = LabState {
             verifier: self.verifier,
             database: self.database,
@@ -135,6 +150,11 @@ impl LabConfig {
             .route("/api/v1/{action}", post(action))
             .layer(DefaultBodyLimit::max(32 * 1024))
             .with_state(state);
+        let app = if let Some(ui) = ui {
+            app.merge(ui)
+        } else {
+            app
+        };
         axum::serve(listener, app)
             .with_graceful_shutdown(async {
                 let _ = tokio::signal::ctrl_c().await;

@@ -533,3 +533,108 @@ import must not enter the new outbox; test that the first **new** message wakes
 only its intended recipient, no simultaneous legacy/managed delivery, and
 rollback preserves the old pilot. No production reads or import until explicit
 approval after all prior gates.
+
+## B7. Runnable synthetic onboarding browser lab (implemented; actual IdP pending)
+
+The lab binary now offers an optional browser experience at `/onboarding`
+when `BRIDGE_MANAGED_LAB_UI_ENABLE=true` and an operator-only synthetic
+fixture file is installed. Its fixture-only one-time sign-in proof is a
+stand-in for a completed independent provider login: the authenticated
+identity, exact registered client/callback and auth/session/S256 context come
+from the protected fixture, never form parameters. This is **not** an OAuth
+provider or production authentication mechanism; no real access token is
+minted, no host connector installed, and no provider session is contacted.
+Default lab REST mode has no browser UI, and the production binary and
+container image do not contain the managed-lab feature.
+
+### Try the complete local flow
+
+Install the existing test dependencies and start a fresh disposable local
+PostgreSQL 17 test service as described for B5; use only the synthetic role
+and loopback maintenance database. Then:
+
+```sh
+cargo build --locked --features managed-lab
+python3 -m pip install -r requirements-test.txt
+export BRIDGE_TEST_DATABASE_URL='postgresql://bridge_test:bridge_test@127.0.0.1:5432/postgres?sslmode=disable'
+python3 deploy/run_managed_onboarding_lab.py --confirm-disposable
+```
+
+The launcher creates a randomly named throwaway database, applies the
+offline managed schema, registers a synthetic host and callback, and starts
+the separate loopback-only binary. It prints the URL and a one-time synthetic
+sign-in proof for each of two lab identities. The proofs are **only for this
+local test**; they are not client IDs/secrets, OAuth access tokens or future
+user setup inputs. It stores only their digests in the protected fixture
+file and deletes the database and fixture on normal exit/Ctrl+C.
+
+1. Open the printed UI in two independent browser profiles. Sign in as the
+   synthetic owner and collaborator using their respective lab proofs.
+2. Owner creates a workspace. Collaborator starts without membership, obtains
+   an enrollment reference, and shares it only with the intended owner.
+3. Owner looks up the reference, reviews the verified recipient label and
+   explicitly creates a bound invitation for their selected workspace.
+   Collaborator accepts the invitation; another account cannot redeem it.
+4. Collaborator chooses their workspace and creates their own connection to
+   the single pre-registered synthetic host. Review available connections,
+   explicitly choose one (no default, even with one candidate), then approve.
+   The UI displays the approved alias; B6 persists the immutable issuer
+   session/grant binding. No token is minted.
+5. Disconnect revokes that exact grant. The previous provider session cannot
+   be rebound; a new independently verified session must consent again.
+
+The UI uses bounded, expiring synthetic sign-in fixtures, one-time login
+proofs, local host/origin restrictions, a unique hashed HttpOnly SameSite
+session reference, per-session CSRF form proof, HTML escaping and no-store/
+content-security headers. It uses the actual B1 invitation, B2 connection and
+B6 grant transactions. Enrollment reference and invite-locator coordination
+are temporary in-process demo state; restarting destroys that UI state, not
+durable grants. Browser sessions are also in-process and HTTP only because
+the app refuses all non-loopback binds. Production must use actual independently
+verified OIDC browser sessions over TLS, Secure cookies, durable protected
+enrollment/consent state, rate/attempt limits, verified recipient labels and
+workspace display names, session management/audit and a real host/provider
+adapter. No production use of fixture login is permitted.
+
+### Reproducible real-provider integration gate (not completed)
+
+The existing CI Keycloak harness only imports a generated disposable realm
+with `quay.io/keycloak/keycloak:26.8.4`. Local execution had no Docker/Podman
+or Maven installation, and the Keycloak 26.8.4 distribution asset download
+timed out; no real provider or signed session refresh was tested here. Do not
+deploy a speculative extension or use a mutable profile/session-note mapper
+as a shortcut.
+
+For the real-provider implementation, extend the existing isolated harness
+with a pinned OAuth-code PKCE client, a fresh synthetic realm and two
+independent browser profiles. Do not use production realms or callback secrets.
+A supported Keycloak extension can implement a post-authentication REQUIRED
+authenticator/required-action, and an access-token protocol mapper
+([official extension guide](https://www.keycloak.org/docs/latest/server_development/)).
+The authenticator must read the authenticated Keycloak identity, validated
+authorization request/client/session, S256 context and exact redirect from
+its trusted provider context, then call the B6 consent begin/confirm
+primitives through a privately authenticated operator service. That service
+must authenticate the provider workload (e.g. mutual TLS/workload identity),
+validate request origin and context, expose no public grant-issuance API, and
+never derive provider context from a browser's editable fields. Its form
+must display the pinned choice snapshot and protect state/nonce/CSRF; the
+IdP continues its own code issuance/PKCE protocol only after explicit consent.
+The mapper/refresh hook must obtain the authoritative current client and
+issuer session from Keycloak, resolve the exact B6 immutable grant without
+a selector argument, and sign only the approved `sid`, `bridge_grant_id`
+and `bridge_connection_id` in the access JWT. It cannot update a generic
+user attribute or mutable note to point another workspace.
+
+Acceptance in the isolated realm: actual authorization code + S256 PKCE
+with the fixed client; wrong verifier/state/callback rejected; independently
+authenticated member selects and consents; code exchange yields the correctly
+typed signed resource/client/session/grant claims; refresh returns exactly
+the same binding; second authorization using the same SSO/client session
+cannot overwrite it, while a genuinely distinct session can choose another
+workspace; revocation blocks resource calls and provider refresh/reconnect,
+with new session/consent required. Test the actual supported ChatGPT/Muse
+callbacks and account/session behavior separately. The browser fixture tests
+cover the product consent sequence and durable transaction boundaries, not
+any real Keycloak extension, code flow, or refresh token. No public white-glove
+integration is claimed until those real-provider gates are green.
