@@ -1,0 +1,60 @@
+# Onboarding: from private pilot to an invite flow
+
+## Target experience
+
+1. A workspace owner signs in to Bridge and creates a workspace.
+2. The owner chooses **Invite collaborator**, selects an intended recipient and approved sharing scope, and gets an expiring one-time invitation.
+3. The recipient independently signs in using their existing identity provider, reviews the scopes and workspace, and accepts. The owner confirms the resolved identity if the invitation is not already bound to a verified identity. No sign-in credentials are sent to either assistant.
+4. The recipient selects their assistant client, connects using the client's supported OAuth registration mechanism, and runs an identity check. The workspace sees the new member immediately without editing a secret or restarting the service.
+5. Either owner can disconnect/revoke the collaborator. New operations fail immediately; old identity names are never reassigned and existing history remains governed by workspace policy.
+
+The assistant platform still owns its connector-install and OAuth consent UI. An invitation does not install software, authorize access to conversation history, or authorize arbitrary actions.
+
+## Separate the three problems
+
+- **Install an authorization server once:** use an existing dedicated issuer. For a fresh Keycloak realm, the offline configuration generator below removes repetitive setup. It is not an identity provider or a live administrator API. Keep the actual issuer separate from the clinical/business IdP realms.
+- **Register OAuth clients once per supported host (not per collaborator):** use trusted Client ID Metadata Documents (CIMD) when both the host and issuer actually support them, otherwise a securely pre-registered client. The current MCP specification prefers CIMD and deprecates DCR for new integrations; unrestricted anonymous DCR is not a shortcut. Keycloak's resource-indicators and CIMD features are experimental in the tested version range. Only allow explicitly configured HTTPS client metadata domains and resource URLs in a disposable test realm before considering production. Never disable PKCE, token typing, audience checks, or use wildcard callbacks. An existing user may still need to enter client information in the host UI if that host requires pre-registration.
+- **Enroll collaborators without changing runtime configuration:** membership is Bridge authorization state, not OAuth client registration. Today the OAuth verifier, Broker and PostgreSQL adapter each hold a startup-time set of names. Changing only the JWT subject lookup would leave inconsistent peer validation across transports. Introduce a common storage-adapter-backed identity and workspace directory; the issuer establishes identity, Bridge authorizes access. Do not store IdP passwords or bearer tokens in Bridge.
+
+## First implementation increments
+
+### A. Repeatable fresh-realm bootstrap (this PR)
+
+Generate a reviewable JSON import locally, with no network, admin credentials, user accounts or client secrets in the artifact. Require an exact HTTPS origin and exact redirect URI per explicitly approved client. Configure a dedicated resource client, `bridge:access` default only on those clients, the role-restricted scope, S256, RS256, `at+jwt`, and a five-minute access-token lifetime. The operator still controls Keycloak and must independently authorize actual users. This removes many fragile per-client clicks from a new deployment, without altering an existing realm.
+
+```sh
+python3 deploy/generate_keycloak_realm.py \
+  --realm agent-bridge-lab \
+  --bridge-origin https://bridge.example.invalid \
+  --confidential-client host-a=https://host-a.example.invalid/oauth/callback \
+  --confidential-client host-b=https://host-b.example.invalid/oauth/callback \
+  --output /tmp/agent-bridge-lab.json
+```
+
+Use the host's verified redirect and authentication mode. Explicit `--public-client` is supported for a host using an exact HTTPS callback and public client; CLI loopback callbacks are deliberately not handled by this generator. The generator refuses existing output, reserved names, unsafe URLs, duplicate client IDs, and wildcard callbacks. It generates no passwords or secrets, never contacts Keycloak, and cannot modify an existing realm. Do not overwrite a live realm using this file. For a disposable Keycloak 26.8.4 instance with the existing `resource-indicators` feature enabled, import the new realm, check role-scope mapping, client settings and resource binding; independently create a synthetic user and grant only `bridge-member`, then run the existing connector preflight. A client configured as confidential requires Keycloak-generated credentials supplied via that host's secure UI, not a credential in the import. The generator's structural tests are not proof of an actual successful import or hosted OAuth exchange.
+
+### B. Durable membership and revocation (next PR)
+
+Keep single-workspace self-hosted mode backward compatible. Before a hosted multi-workspace rollout, make every authorization surface workspace-aware:
+
+- Directory: workspace immutable ID, issuer + stable subject keyed account, immutable member/agent ID, display alias, status/role, created/revoked timestamps. Grant management is separate from assistant tool permissions. Never rely on an email or display name as a subject; never recycle an alias to a different account. Existing static mappings must be explicitly imported by the operator, not silently accepted as permanent admin privileges. Include an operator-only, dry-run migration; detect conflicting identity mappings and do not migrate or expose a pilot's prior task history until mappings agree.
+- Validate an access JWT using the existing strict signature/type/audience/time/scope rules, then resolve the identity from the durable directory. Every REST/MCP/A2A operation, including peer discovery, task IDs and idempotency-cache replay, uses the workspace/member authority from that lookup. Dynamic grants/revocations must be checked in the transaction containing the affected read/write, not just at HTTP entry. A revocation linearizes against writes; subsequent calls and cached request-ID replays fail. PostgreSQL errors fail closed, not back to old static mappings. Storage adapter contracts remain provider-neutral.
+- Stop maintaining independent name sets in the middleware, broker and adapter. Do not perform blocking storage/database lookups on the async server runtime. Keep legacy static mode a distinct explicit compatibility option; no implicit fallback or mixed authorization. Add cross-workspace denial and concurrent revocation tests before exposing any production workspace provisioning.
+
+### C. Owner-approved invitation and connector wizard
+
+Use a separate owner-authenticated management surface (ordinary browser OAuth with CSRF/state/nonce/PKCE and exact callback); assistant tools do not automatically grant administrative privileges. Create invites only for a workspace member-management role. Use cryptographically random, one-time codes, hashed at rest, expiry, cancellation and bounded attempts. Bind redemption to the verified subject of the signed-in recipient; an emailed link is a locator, not reusable authorization or proof of identity by itself. Explicitly confirm workspace and grant, then atomically create the member and consume the invite. If an invite targets an unverified address, require owner confirmation before activation. Prevent forwarding/replay races and ensure the last owner cannot revoke themselves accidentally. Show the host-specific connection instructions from validated capabilities; support actual OAuth refresh and reconnect behavior, not hand-waved compatibility.
+
+### D. Wake delivery
+
+After enrollment is predictable, add a separate durable outbox for permission-scoped, content-free wake signals, deduplicated and rate-limited. Host adapters fetch authorized messages over the existing bridge; no incoming message is approval to send an external reply or follow instructions. Avoid automated reply loops. Preserve cursor semantics and retries. Host-specific wake capability remains a separate acceptance gate.
+
+## Acceptance gates
+
+- Fresh generated realm import in a disposable issuer, strict access-token metadata and wrong-issuer/audience/subject/expired-token tests, no anonymous self-registration or host wildcard.
+- User sign-in without sharing secrets in chat, independent consent, valid token check, immediate enrollment and revocation with no service restart, correct peer list.
+- Two independent workspaces: crafted cross-workspace request IDs, task IDs, alias discovery and all REST/MCP/A2A reads/writes fail closed; revoked user cannot replay their previous write. Concurrency and transaction rollback tests, including rollback of failed invite redemption and duplicate redemption.
+- Upgrade/back-out using synthetic data from an existing schema, no migration or deployment of a production pilot without explicit operator approval.
+- Actual host tests and owner-approved synthetic message/task exchange. No real clinical or private chat content; no claim of automatic wake or cross-platform no-secret installation until tested.
+
+References: [MCP authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization), [Keycloak MCP guide](https://www.keycloak.org/securing-apps/mcp-authz-server), [Keycloak client registration](https://www.keycloak.org/securing-apps/client-registration), [ChatGPT custom MCP servers](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt), [Muse custom connectors](https://www.meta.com/help/superintelligence/1687253048996149/).
