@@ -52,7 +52,11 @@ jobs:
           python-version: '3.12'
       - run: pip install -r requirements-test.txt
       - run: python -m unittest discover -s tests -v
-      - run: python -m unittest discover -s deploy -p test_ecs_render.py -v
+      - run: python -m unittest discover -s deploy -p 'test_*.py' -v
+      - name: Import generated realm into disposable Keycloak
+        run: |
+          python3 deploy/generate_keycloak_realm.py --realm agent-bridge-ci --bridge-origin https://bridge.example.invalid --confidential-client host-a=https://host-a.example.invalid/callback --confidential-client host-b=https://host-b.example.invalid/callback --output "$RUNNER_TEMP/bridge-realm.json"
+          docker run --rm --network none -v "$RUNNER_TEMP/bridge-realm.json:/tmp/bridge-realm.json:ro" quay.io/keycloak/keycloak:26.8.4 import --file /tmp/bridge-realm.json --override=false --db=dev-file --features=resource-indicators
   container:
     runs-on: ubuntu-latest
     timeout-minutes: 20

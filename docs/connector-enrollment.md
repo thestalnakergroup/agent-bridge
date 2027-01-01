@@ -8,13 +8,12 @@ consent, OAuth client registration and token renewal; Bridge verifies access
 tokens and maps each enrolled identity to a distinct mailbox. Local protocol and
 authentication tests are not a successful live hosted-connector test.
 
-As of December 2026, the official product documentation establishes the
-following, but deployment and actual account/connector tests are still needed:
+As of January 2027, a pre-registered ChatGPT connector and a separately enrolled Meta Muse connector authenticated and exchanged approved messages in a private HTTPS pilot. That establishes actual interoperability for those configurations, not general installation, refresh or automatic wake support. The following product capabilities and remaining verification gates apply:
 
 | Platform | Documented capability | Still needs verification |
 | --- | --- | --- |
-| ChatGPT | Business and Enterprise/Edu workspaces support authorized creation of custom MCP servers on web. ChatGPT's OAuth client uses authorization-code + PKCE (S256), resource discovery, and supported OAuth client registration modes. | Workspace permissions and installation; whether the intended assistant/runtime can invoke the custom plugin; actual sign-in, refresh and tool calls. A regular ChatGPT plugin connection alone does not establish availability in every assistant surface. |
-| Meta Muse | Owners can ask Muse to create a custom connector for an external service; Muse stores credentials in its secure credential store. | No public documentation establishing custom MCP support, import of an OpenAPI document, arbitrary headers, RFC 8707 resource-bound OAuth, JWT profiles, refresh support, or autonomous inbox polling. Confirm supported options in the owner's actual Muse account. |
+| ChatGPT | Business and Enterprise/Edu workspaces support authorized creation of custom MCP servers on web. ChatGPT's OAuth client uses authorization-code + PKCE (S256), resource discovery, and supported OAuth client registration modes. | Pre-registered OAuth sign-in and tool calls succeeded in the private pilot. Workspace-specific install/publish policy, refresh and other assistant surfaces still require verification. |
+| Meta Muse | Owners can ask Muse to create a custom connector for an external service; Muse stores credentials in its secure credential store. | A custom remote MCP connection with a dedicated pre-registered OAuth client succeeded in the private pilot. CIMD/DCR, refresh across expiry, autonomous inbox polling and other host configurations remain unverified. |
 
 Sources: [OpenAI custom MCP connections](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt),
 [OpenAI OAuth authentication](https://developers.openai.com/plugins/build/auth),
@@ -128,7 +127,7 @@ see the separately approved mixed-mode extension below.
 
 ## 2. Choose and configure an established authorization server
 
-Use an isolated identity tenant and avoid custom login/token issuance. Configure:
+Use an isolated identity tenant and avoid custom login/token issuance. For a fresh, dedicated Keycloak realm, see the [offline realm generator and onboarding roadmap](onboarding.md). It does not modify existing realms. Configure:
 
 - An API identifier equal to the full canonical MCP URL, and API scope
   `bridge:access`. Restrict scope grants to the approved test identities.
