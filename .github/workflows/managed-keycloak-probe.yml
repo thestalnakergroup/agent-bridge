@@ -1,0 +1,44 @@
+name: Managed Keycloak provider probe
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'deploy/probe_keycloak_sessions.py'
+      - 'deploy/test_probe_keycloak_sessions.py'
+      - 'tests/provider_probe.rs'
+      - '.github/workflows/managed-keycloak-probe.yml'
+permissions:
+  contents: read
+jobs:
+  disposable-provider:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:17-bookworm@sha256:b05ed042e6779f57c6a9b67eb475035c254a7ac8b6dfb1280491aa5bd83da3b8
+        env:
+          POSTGRES_USER: bridge_test
+          POSTGRES_PASSWORD: bridge_test
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U bridge_test -d postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      BRIDGE_TEST_DATABASE_URL: postgresql://bridge_test:bridge_test@127.0.0.1:5432/postgres?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.101.0'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements-test.txt
+      - name: Compile offline contract probe
+        run: cargo test --locked --test provider_probe --no-run
+      - name: Run isolated real provider code/PKCE/refresh and session binding probe
+        run: python3 deploy/probe_keycloak_sessions.py --confirm-disposable

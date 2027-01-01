@@ -638,3 +638,62 @@ callbacks and account/session behavior separately. The browser fixture tests
 cover the product consent sequence and durable transaction boundaries, not
 any real Keycloak extension, code flow, or refresh token. No public white-glove
 integration is claimed until those real-provider gates are green.
+
+## B8. Opt-in real Keycloak provider session probe (separate CI)
+
+The separate `Managed Keycloak provider probe` workflow runs when the probe
+files change (and supports manual dispatch once available on the default
+branch). It uses the active immutable Quay manifest digest for stock Keycloak
+26.8.4, a dedicated randomly named container, a throwaway realm generated
+from the existing realm bootstrap, an ephemeral loopback TLS certificate,
+and a synthetic account. The public host client has an exact HTTPS callback,
+S256 mandatory, no direct grant or client secret, and stock provider consent.
+The Python code follows only the local realm and inspects, never fetches,
+the synthetic host redirect. No production realm or credential is read;
+the container and certificates are destroyed at exit. The stock container
+already packages its Java runtime; no custom JDK/Maven provider build is used.
+
+Run against the same disposable PG17 fixture from the lab test (Docker and
+OpenSSL required):
+
+```sh
+export BRIDGE_TEST_DATABASE_URL='postgresql://bridge_test:bridge_test@127.0.0.1:5432/postgres?sslmode=disable'
+python3 -m pip install -r requirements-test.txt
+python3 deploy/probe_keycloak_sessions.py --confirm-disposable
+```
+
+This is a **real provider probe**, not a deployed issuer adapter:
+
+- Perform real authorization-code + S256 PKCE, stock consent, public-client
+  code exchange and actual refresh. Reject wrong verifier or replayed code.
+  Verify the actual access JWT signature against the pinned local issuer
+  JWKS and validate signed issuer, subject, resource, client, session ID,
+  scope and lifetime. Separately report strict managed token profile flags
+  (typed access token, singleton resource audience, client_id claim); a
+  mismatch is a release-gate failure, not a reason to loosen the verifier.
+- Obtain two independently cookie-separated browser sessions for the same
+  human/client; each should have a distinct signed issuer `sid` and preserve
+  it on actual refresh. Observe and report whether same-browser
+  reauthorization reuses the original `sid`, and whether the earlier refresh
+  token remains valid with unchanged identity or is rejected. A previously
+  valid refresh must never silently switch signed session.
+- The probe passes only minimal **verified** real provider contexts (not raw
+  access/refresh tokens, authorization codes or passwords) to an explicitly
+  invoked, otherwise ignored Rust repository test in an isolated PG database.
+  The harness stands in for the trusted issuer adapter; its authorization
+  transaction identifiers are synthetic fixture IDs, not authentic Keycloak
+  SPI internals. It uses actual B6 explicit consent and immutable session
+  binding primitives against those observed issuer contexts, proving that
+  distinct sessions can select different connections, real refreshed
+  contexts resolve the same approved grants, a reused session cannot rebind,
+  and revoking one grant blocks its lookup/data calls while leaving the
+  other session alone.
+
+This does not yet integrate a Keycloak required-action/authenticator,
+protocol mapper, custom signed connection/grant claim issuance, provider
+session revocation, or actual ChatGPT/Muse consent. The real provider proof
+covers session behavior and compatibility; even a green probe is not a
+production managed-auth or no-secret-host release. A supported extension
+must still obtain verified provider contexts directly, perform independent
+consent, sign the exact immutable claims on code exchange/refresh, and pass
+the host-specific and production security gates above.
