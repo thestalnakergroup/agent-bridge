@@ -1,6 +1,9 @@
 //! Strict isolated lab verifier. No static subject-to-alias mapping, discovery,
 //! untrusted key retrieval or fallback to legacy bearer/authentication exists.
-use crate::{connections::VerifiedConnectionGrant, workspaces::VerifiedIdentity};
+use crate::{
+    connections::{ProviderBinding, VerifiedConnectionGrant},
+    workspaces::VerifiedIdentity,
+};
 use anyhow::{Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
@@ -65,6 +68,8 @@ struct Claims {
     azp: Option<String>,
     token_use: Option<String>,
     bridge_connection_id: String,
+    bridge_grant_id: String,
+    sid: String,
 }
 
 /// Successful verification owns only the minimum identity context. No token
@@ -77,6 +82,8 @@ pub struct VerifiedAccess {
     resource: String,
     connection_id: String,
     expires_at: u64,
+    grant_id: String,
+    session_id: String,
 }
 impl VerifiedAccess {
     pub fn grant(&self) -> VerifiedConnectionGrant<'_> {
@@ -89,6 +96,10 @@ impl VerifiedAccess {
             resource: &self.resource,
             connection_id: &self.connection_id,
             expires_at: self.expires_at,
+            provider_binding: Some(ProviderBinding {
+                grant_id: &self.grant_id,
+                session_id: &self.session_id,
+            }),
         }
     }
 }
@@ -290,7 +301,10 @@ impl ManagedVerifier {
                     .as_deref()
                     .is_some_and(|azp| azp != claims.client_id)
                 && Uuid::parse_str(&claims.bridge_connection_id)
-                    .is_ok_and(|u| u.to_string() == claims.bridge_connection_id && !u.is_nil()),
+                    .is_ok_and(|u| u.to_string() == claims.bridge_connection_id && !u.is_nil())
+                && Uuid::parse_str(&claims.bridge_grant_id)
+                    .is_ok_and(|u| u.to_string() == claims.bridge_grant_id && !u.is_nil())
+                && valid_client(&claims.sid),
             "invalid access"
         );
         Ok(VerifiedAccess {
@@ -300,6 +314,8 @@ impl ManagedVerifier {
             resource: self.resource.clone(),
             connection_id: claims.bridge_connection_id,
             expires_at: claims.exp,
+            grant_id: claims.bridge_grant_id,
+            session_id: claims.sid,
         })
     }
 }

@@ -106,6 +106,7 @@ impl LabConfig {
             .map_err(|_| anyhow!("lab DB unavailable"))?;
         let ready:bool=client.query_one("SELECT to_regclass('managed_bridge.connections') IS NOT NULL
             AND to_regclass('managed_bridge.requests') IS NOT NULL AND to_regclass('managed_bridge.wake_outbox') IS NOT NULL
+            AND to_regclass('managed_bridge.issuer_grants') IS NOT NULL AND to_regclass('managed_bridge.authorization_choices') IS NOT NULL
             AND to_regclass('public.agent_bridge_schema_migrations') IS NULL",&[])
             .map_err(|_|anyhow!("lab DB unavailable"))?.get(0);
         ensure!(ready, "isolated staged schema required");

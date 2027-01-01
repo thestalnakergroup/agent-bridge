@@ -333,7 +333,8 @@ token type `at+jwt`, exact issuer and singleton resource audience, stable
 subject, `bridge:access` scope, valid temporal claims and a maximum five-minute
 lifetime. `client_id` must be explicitly allowed; if `azp` exists it must
 agree. The signed custom `bridge_connection_id` claim must be a canonical
-non-nil UUID. Missing or altered identity, issuer, client, scope, audience,
+non-nil UUID. B6 additionally requires a signed `bridge_grant_id` and issuer
+`sid` bound to a durable, immutable consent grant. Missing or altered identity, issuer, client, scope, audience,
 selector, ID/session token type or signing key fails closed. A valid JWT is
 not yet Bridge authorization: the database resolves that exact issuer,
 subject, client, resource and signed selector against a current connection,
@@ -375,8 +376,9 @@ all features and runs this test; production image builds only the existing
 
 ### Issuer and host binding remain a release gate
 
-The test issuer signs the selector only as a synthetic fixture. No actual
-issuer mapper, OAuth grant binding or supported host flow has been implemented.
+The test issuer signs the selectors only as a synthetic fixture. B6 stages
+the durable issuer consent/session binding contract below; no actual issuer
+mapper, OAuth code/refresh integration or supported host flow has been implemented.
 A production issuer must issue `bridge_connection_id` only after independent
 member consent to that specific connection and server-side grant binding, and
 must retain the same binding on refresh and reconnect. Never populate it from
@@ -391,3 +393,143 @@ must build a real management/issuer consent-and-grant mechanism, supported
 MCP/A2A transport paths, production-grade TLS/database role isolation, audit,
 protected wake dispatch, quotas/billing and a verified migration rehearsal
 before any public exposure or pilot data cutover.
+
+## B6. Immutable issuer-session consent contract (staged; Keycloak integration pending)
+
+A fixed host OAuth client can authenticate the same human into multiple
+workspaces, but the provider may reuse its existing SSO client session. In
+Keycloak, a user session owns a mapping keyed by client UUID; there is not
+necessarily a distinct client session for every authorization request. See the
+[Keycloak user-session API](https://www.keycloak.org/docs-api/26.8.4/javadocs/org/keycloak/models/UserSessionModel.html),
+[client-session API](https://www.keycloak.org/docs-api/26.8.0/javadocs/org/keycloak/models/AuthenticatedClientSessionModel.html)
+and [session timeout documentation](https://www.keycloak.org/docs/26.4.7/server_admin/).
+Updating one mutable user/client session note (or editable profile attribute)
+to a new workspace would risk silently changing the grant associated with an
+older refresh token. Reauthentication/prompt=login alone is not evidence of
+an independently distinct session. Keycloak's
+[authorization code flow](https://www.keycloak.org/securing-apps/oidc-layers)
+and [server extension points](https://www.keycloak.org/docs/latest/server_development/)
+are the integration path to evaluate; the staged code does **not** implement a
+custom identity provider, OAuth token endpoint, Keycloak authenticator or mapper.
+
+### Staged contract
+
+- Register the exact trusted host callback once, alongside the pinned
+  issuer/client/resource tuple. The issuer must authenticate the human first,
+  independently verify the authorization-code flow, exact registered callback,
+  resource and client, S256 PKCE, protocol state/nonce, and supply the actual
+  issuer-owned authorization-transaction identifier and stable issuer session
+  ID. A verified provider context is **not** a request DTO. Do not accept these
+  values as browser assertions or add a user-editable connection attribute.
+- The trusted issuer adapter can begin a consent challenge. Its five-minute
+  one-time high-entropy form proof is stored only as a hash; the challenge is
+  bound to the exact verified account, host, callback, authorization transaction,
+  issuer session and S256 challenge. Only active connections belonging to that
+  human and host are presented; the choices are stored as a snapshot. Even one
+  eligible connection requires explicit confirmation. The form's selected
+  connection is only a locator, not authority: confirmation verifies the same
+  provider transaction and proof, the displayed choice and fresh membership,
+  connection and host under the workspace and host locks. A concurrent expiry,
+  revocation, mismatched transaction, PKCE, account or unlisted choice fails.
+  The provider still owns and must validate real authorization codes, PKCE
+  verifiers, browser session/CSRF, state/nonce and token protocol. These
+  primitives do not replace any of those checks.
+- On confirmation, create one immutable grant for exact issuer + client +
+  provider-session ID (the ID is hashed at rest), linked to the one approved
+  connection and resource. The unique constraint applies even across
+  different resources and persists after revocation. Two authorization tabs
+  in the same issuer session cannot rebind or race to two grants; only one
+  succeeds. Distinct independently verified issuer sessions for the same
+  human/client can bind different connections/workspaces. A fresh session
+  requires explicit consent again.
+- When the supported identity provider has actually validated a code exchange
+  or refresh token, its trusted adapter calls `resolve_issuer_grant` with
+  that exact verified issuer/session/client/resource/subject. There is no
+  requested connection argument. The returned grant/connection pair is
+  invariant on refresh. The provider must sign the canonical
+  `bridge_grant_id`, `bridge_connection_id` and its actual stable `sid` in
+  the typed access JWT; the lab verifier requires all three and rechecks the
+  exact active grant and connection under the data transaction's locks. A
+  genuinely signed token cannot select a different connection by replacing
+  one claim with another grant's value. The B1–B4 trusted offline repository
+  fixture context is not a network entry point; the lab never accepts an
+  unbound grant. Before any production transport, remove or isolate those
+  fixture-only unbound call paths from runtime code.
+- Owners or the responsible active member can revoke a grant from a trusted
+  management session; its session key remains permanently reserved. This
+  immediately denies data reads/writes/replays, even if a provider token has
+  not yet expired, and prevents future adapter lookup for refresh.
+  Connection/member/registered-host revocation also invalidates resolution.
+  Provider refresh-token invalidation/logout and cookie/session cleanup
+  must also be wired and tested; these records do not remotely revoke Keycloak
+  sessions by themselves.
+
+### White-glove account-first and reconnect experience
+
+The independently authenticated recipient who is not yet a Bridge member is
+shown enrollment-required, not an empty/default workspace and not an OAuth
+error asking for a client secret. They first create/sign into their existing
+identity-provider account. The owner must approve the verified stable
+issuer/subject (a future human-friendly enrollment request screen) and issue
+the bound one-time invitation; email or display name is never proof of
+identity. On acceptance, the member explicitly creates their own assistant
+connection for the developer-registered host. If they have no eligible
+connection, the consent flow returns connection-required; the one or several
+available connections are then offered with a clear workspace label and
+connection alias (the staged directory provides stable IDs and aliases;
+human-readable workspace labels are management UI work). None of these steps
+requires the end user to paste a client ID/secret. An unsupported host must
+fail clearly instead of skipping consent.
+
+For hosts that reuse one issuer session and cannot create an independent
+session/grant per connection, a safe practical initial product constraint is
+at most one active connector for that human/host account, selected explicitly
+in the consent UI (enforce as product policy before rollout). It is NOT an
+automatic default selection. To switch, owner/member explicitly disconnects
+and revokes the old grant, the provider invalidates that session/refresh token,
+and a new independently verified session and consent is established. An old
+session ID cannot be reused even for the same connection. Hosts that can
+establish independently verified distinct sessions may use multiple
+connections without changing existing grants. This is a planned fallback,
+not proven host interoperability.
+
+### What was actually tested and what remains
+
+Disposable PostgreSQL tests exercise the trusted issuer adapter contract:
+account-first enrollment, exact callback/S256/context and displayed-choice
+validation, one-time/expiry and stored hash, two independent sessions selecting
+different connections, racing same-session choices, invariant refresh lookup,
+tampering, revoked grant denial, and safe reconnect on a new session. The
+loopback REST lab exercises genuinely signed synthetic JWTs with grant,
+connection and session claims, rejects claim substitution, and proves that a
+revoked grant denies subsequent access while the other session still works.
+Synthetic reissued JWTs and adapter lookups are **not** actual Keycloak refresh
+transactions. This executor lacked a runnable Keycloak/Docker or Java
+extension build toolchain; the secure production provider integration remains
+unproven. Do not enable a default session-note mapper or issue custom tokens
+in Bridge as a workaround.
+
+The next real-provider gate is a fresh isolated Keycloak 26.8.x realm and
+actual provider-supported authenticator/required-action and token mapper or
+equivalent issuer-side hook, using the fixed registered client, real OAuth
+authorization code + S256 PKCE, and two separately authenticated provider
+sessions. Prove same-session second authorization is refused, separate session
+connection choice and consent, code replay/PKCE mismatch denied, true refresh
+returns exactly the original signed claims, old grant/refresh fails after
+revoke and safe reconnect needs a fresh session. Test real ChatGPT and Muse
+on their actual supported OAuth UI, callback and cookie/session behavior.
+There is no assertion of no-secret host support until that succeeds.
+
+### Migration high-water gate
+
+The legacy pilot's inbox uses global message sequence numbers; managed inboxes
+use per-recipient connection cursors. Preserve approved immutable historical
+message/task identifiers and participant ownership, not raw legacy cursor
+numbers, callback secrets or outstanding delivery attempts. Reconstruct managed
+per-recipient sequence and high-water marks in a synthetic importer dry run,
+validate counts/checksums and history access through the correct connection,
+and create fresh verified subscriptions only after that boundary. Historical
+import must not enter the new outbox; test that the first **new** message wakes
+only its intended recipient, no simultaneous legacy/managed delivery, and
+rollback preserves the old pilot. No production reads or import until explicit
+approval after all prior gates.

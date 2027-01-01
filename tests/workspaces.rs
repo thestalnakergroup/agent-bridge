@@ -41,6 +41,11 @@ fn managed_wake_transactions() -> anyhow::Result<()> {
     with_database(run_wakes)
 }
 
+#[test]
+fn managed_issuer_consent_transactions() -> anyhow::Result<()> {
+    with_database(run_consent)
+}
+
 fn with_database(test: fn(Config) -> anyhow::Result<()>) -> anyhow::Result<()> {
     let Ok(url) = env::var("BRIDGE_TEST_DATABASE_URL") else {
         eprintln!("BRIDGE_TEST_DATABASE_URL absent; skipping PostgreSQL integration");
@@ -202,6 +207,7 @@ fn verified_grant<'a>(
             .unwrap()
             .as_secs()
             + 3600,
+        provider_binding: None,
     }
 }
 
@@ -1189,5 +1195,468 @@ fn run_wakes(config: Config) -> anyhow::Result<()> {
         AckState::Canceled
     );
     assert!(claim_next(&mut client)?.is_none());
+    Ok(())
+}
+
+fn run_consent(config: Config) -> anyhow::Result<()> {
+    use agent_bridge::connections::ProviderBinding;
+    use agent_bridge::issuer_consent::*;
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    const CALLBACK: &str = "https://host.example.invalid/callback";
+    const UNENROLLED: VerifiedIdentity<'static> = VerifiedIdentity {
+        issuer: "https://issuer.example.invalid",
+        subject: "new-account",
+    };
+    let mut client = config.connect(NoTls)?;
+    install_schema(&mut client)?;
+    let one = create_workspace(&mut client, OWNER, "owner")?;
+    let two = create_workspace(&mut client, OWNER, "owner")?;
+    let host = register_host(&mut client, OWNER.issuer, HOST_CLIENT, RESOURCE)?;
+    register_callback(&mut client, &host, CALLBACK)?;
+    assert!(register_callback(&mut client, &host, "https://host.example.invalid/*").is_err());
+    assert!(register_callback(&mut client, &host, CALLBACK).is_err());
+    let a = create_connection(&mut client, &one.workspace_id, OWNER, &host, "agent-a")?;
+    let a2 = create_connection(&mut client, &two.workspace_id, OWNER, &host, "agent-a")?;
+    let invite = issue_invite(&mut client, &one.workspace_id, OWNER, PEER, "peer", 60)?;
+    let peer = redeem_invite(&mut client, &one.workspace_id, PEER, &invite.code)?;
+    let b = create_connection(&mut client, &one.workspace_id, PEER, &host, "agent-b")?;
+    let pkce = URL_SAFE_NO_PAD.encode([7u8; 32]);
+    let different_pkce = URL_SAFE_NO_PAD.encode([8u8; 32]);
+    let session = VerifiedIssuerSession {
+        identity: OWNER,
+        client_id: HOST_CLIENT,
+        resource: RESOURCE,
+        session_id: "issuer-sso-one",
+    };
+    let auth = VerifiedAuthorization {
+        session,
+        authorization_session_id: "oidc-auth-one",
+        redirect_uri: CALLBACK,
+        pkce_s256_challenge: &pkce,
+    };
+    let auth2 = VerifiedAuthorization {
+        session: VerifiedIssuerSession {
+            session_id: "issuer-sso-two",
+            ..session
+        },
+        authorization_session_id: "oidc-auth-two",
+        ..auth
+    };
+    let unknown = VerifiedAuthorization {
+        session: VerifiedIssuerSession {
+            identity: UNENROLLED,
+            session_id: "issuer-sso-new",
+            ..session
+        },
+        authorization_session_id: "oidc-auth-new",
+        ..auth
+    };
+    assert!(matches!(
+        begin_consent(&mut client, unknown)?,
+        ConsentOffer::NeedsMembership
+    ));
+    // An account-first newcomer can now be explicitly bound by owner after
+    // identity verification, but invitation acceptance alone grants no host connection.
+    let invitation = issue_invite(
+        &mut client,
+        &one.workspace_id,
+        OWNER,
+        UNENROLLED,
+        "new-account",
+        60,
+    )?;
+    assert!(matches!(
+        begin_consent(&mut client, unknown)?,
+        ConsentOffer::NeedsMembership
+    ));
+    redeem_invite(&mut client, &one.workspace_id, UNENROLLED, &invitation.code)?;
+    assert!(matches!(
+        begin_consent(&mut client, unknown)?,
+        ConsentOffer::NeedsConnection
+    ));
+    let new_connection = create_connection(
+        &mut client,
+        &one.workspace_id,
+        UNENROLLED,
+        &host,
+        "new-agent",
+    )?;
+    let ConsentOffer::Choose(new_offer) = begin_consent(&mut client, unknown)? else {
+        panic!("expected explicit consent even for one connection");
+    };
+    assert_eq!(new_offer.choices.len(), 1);
+    assert_eq!(
+        new_offer.choices[0].connection_id,
+        new_connection.connection_id
+    );
+    assert!(resolve_issuer_grant(&mut client, unknown.session).is_err());
+
+    assert!(
+        begin_consent(
+            &mut client,
+            VerifiedAuthorization {
+                redirect_uri: "https://host.example.invalid/other",
+                ..auth
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        begin_consent(
+            &mut client,
+            VerifiedAuthorization {
+                pkce_s256_challenge: "plain",
+                ..auth
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        begin_consent(
+            &mut client,
+            VerifiedAuthorization {
+                session: VerifiedIssuerSession {
+                    client_id: "other-client",
+                    ..session
+                },
+                ..auth
+            }
+        )
+        .is_err()
+    );
+    let ConsentOffer::Choose(first) = begin_consent(&mut client, auth)? else {
+        panic!("consent unavailable");
+    };
+    let ConsentOffer::Choose(second) = begin_consent(&mut client, auth2)? else {
+        panic!("consent unavailable");
+    };
+    assert_eq!(
+        first
+            .choices
+            .iter()
+            .map(|c| c.connection_id.as_str())
+            .collect::<std::collections::BTreeSet<_>>(),
+        [&a.connection_id[..], &a2.connection_id[..]]
+            .into_iter()
+            .collect()
+    );
+    assert!(begin_consent(&mut client, auth).is_err()); // same auth transaction cannot be replayed
+    assert!(confirm_consent(&mut client, auth2, &first.id, &first.code, &a.connection_id).is_err());
+    assert!(confirm_consent(&mut client, auth, &first.id, &second.code, &a.connection_id).is_err());
+    assert!(
+        confirm_consent(
+            &mut client,
+            VerifiedAuthorization {
+                pkce_s256_challenge: &different_pkce,
+                ..auth
+            },
+            &first.id,
+            &first.code,
+            &a.connection_id
+        )
+        .is_err()
+    );
+    assert!(
+        confirm_consent(
+            &mut client,
+            VerifiedAuthorization {
+                session: VerifiedIssuerSession {
+                    identity: PEER,
+                    ..session
+                },
+                ..auth
+            },
+            &first.id,
+            &first.code,
+            &a.connection_id
+        )
+        .is_err()
+    );
+    assert!(confirm_consent(&mut client, auth, &first.id, &first.code, &b.connection_id).is_err());
+    // A connection created after the form was shown cannot be substituted for
+    // the snapshot of explicitly displayed choices.
+    let later = create_connection(&mut client, &one.workspace_id, OWNER, &host, "later")?;
+    assert!(
+        confirm_consent(
+            &mut client,
+            auth,
+            &first.id,
+            &first.code,
+            &later.connection_id
+        )
+        .is_err()
+    );
+    let g1 = confirm_consent(&mut client, auth, &first.id, &first.code, &a.connection_id)?;
+    let g2 = confirm_consent(
+        &mut client,
+        auth2,
+        &second.id,
+        &second.code,
+        &a2.connection_id,
+    )?;
+    assert_eq!(g1.connection_id, a.connection_id);
+    assert_eq!(g2.connection_id, a2.connection_id);
+    let stored_hash: Vec<u8> = client
+        .query_one(
+            "SELECT consent_hash FROM managed_bridge.authorization_choices WHERE id=$1",
+            &[&first.id],
+        )?
+        .get(0);
+    assert_eq!(stored_hash.len(), 32);
+    assert_ne!(stored_hash, first.code.as_bytes());
+    assert!(confirm_consent(&mut client, auth, &first.id, &first.code, &a2.connection_id).is_err());
+    // Refresh has no selector argument; same exact provider context resolves
+    // the original grant even when another session selected another workspace.
+    for _ in 0..3 {
+        assert_eq!(resolve_issuer_grant(&mut client, session)?, g1);
+        assert_eq!(resolve_issuer_grant(&mut client, auth2.session)?, g2);
+    }
+    assert!(
+        resolve_issuer_grant(
+            &mut client,
+            VerifiedIssuerSession {
+                identity: PEER,
+                ..session
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        resolve_issuer_grant(
+            &mut client,
+            VerifiedIssuerSession {
+                client_id: "other-client",
+                ..session
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        resolve_issuer_grant(
+            &mut client,
+            VerifiedIssuerSession {
+                resource: "https://bridge.example.invalid/other",
+                ..session
+            }
+        )
+        .is_err()
+    );
+    let alternate_resource = "https://bridge.example.invalid/alternate/mcp";
+    let alternate_host = register_host(&mut client, OWNER.issuer, HOST_CLIENT, alternate_resource)?;
+    register_callback(&mut client, &alternate_host, CALLBACK)?;
+    create_connection(
+        &mut client,
+        &one.workspace_id,
+        OWNER,
+        &alternate_host,
+        "alternate-resource",
+    )?;
+    assert!(
+        begin_consent(
+            &mut client,
+            VerifiedAuthorization {
+                session: VerifiedIssuerSession {
+                    resource: alternate_resource,
+                    ..session
+                },
+                authorization_session_id: "other-resource-flow",
+                ..auth
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        begin_consent(
+            &mut client,
+            VerifiedAuthorization {
+                authorization_session_id: "rebind-one",
+                ..auth
+            }
+        )
+        .is_err()
+    );
+    let binding = ProviderBinding {
+        grant_id: &g1.grant_id,
+        session_id: session.session_id,
+    };
+    let mut granted = verified_grant(OWNER, &a);
+    granted.provider_binding = Some(binding);
+    assert!(list_peers(&mut client, granted, 100).is_ok());
+    assert!(
+        list_peers(
+            &mut client,
+            VerifiedConnectionGrant {
+                connection_id: &a2.connection_id,
+                ..granted
+            },
+            100
+        )
+        .is_err()
+    );
+    assert!(
+        list_peers(
+            &mut client,
+            VerifiedConnectionGrant {
+                provider_binding: Some(ProviderBinding {
+                    grant_id: &g2.grant_id,
+                    ..binding
+                }),
+                ..granted
+            },
+            100
+        )
+        .is_err()
+    );
+    assert!(
+        list_peers(
+            &mut client,
+            VerifiedConnectionGrant {
+                provider_binding: Some(ProviderBinding {
+                    session_id: "issuer-sso-two",
+                    ..binding
+                }),
+                ..granted
+            },
+            100
+        )
+        .is_err()
+    );
+
+    // One provider SSO session raced through two authorization requests:
+    // uniqueness permits one binding, never a last-write-wins switch.
+    let race_s = VerifiedIssuerSession {
+        session_id: "issuer-sso-race",
+        ..session
+    };
+    let race_a = VerifiedAuthorization {
+        session: race_s,
+        authorization_session_id: "race-a",
+        ..auth
+    };
+    let race_b = VerifiedAuthorization {
+        session: race_s,
+        authorization_session_id: "race-b",
+        ..auth
+    };
+    let ConsentOffer::Choose(r1) = begin_consent(&mut client, race_a)? else {
+        panic!("missing race challenge");
+    };
+    let ConsentOffer::Choose(r2) = begin_consent(&mut client, race_b)? else {
+        panic!("missing race challenge");
+    };
+    // Scoped worker borrows immutable verified contexts without retaining credentials.
+    thread::scope(|scope| -> anyhow::Result<()> {
+        let remote = config.clone();
+        let r1_ref = &r1;
+        let a_ref = &a;
+        let worker = scope.spawn(move || {
+            confirm_consent(
+                &mut remote.connect(NoTls).unwrap(),
+                race_a,
+                &r1_ref.id,
+                &r1_ref.code,
+                &a_ref.connection_id,
+            )
+        });
+        let local = confirm_consent(&mut client, race_b, &r2.id, &r2.code, &a2.connection_id);
+        let other = worker.join().expect("consent worker panicked");
+        let chosen = match (local, other) {
+            (Ok(g), Err(_)) | (Err(_), Ok(g)) => g,
+            _ => panic!("expected exactly one grant"),
+        };
+        assert_eq!(resolve_issuer_grant(&mut client, race_s)?, chosen);
+        Ok(())
+    })?;
+
+    assert!(revoke_issuer_grant(&mut client, &one.workspace_id, PEER, &g1.grant_id).is_err());
+    assert!(revoke_issuer_grant(&mut client, &two.workspace_id, OWNER, &g1.grant_id).is_err());
+    revoke_issuer_grant(&mut client, &one.workspace_id, OWNER, &g1.grant_id)?;
+    assert!(resolve_issuer_grant(&mut client, session).is_err());
+    assert!(list_peers(&mut client, granted, 100).is_err());
+    assert_eq!(resolve_issuer_grant(&mut client, auth2.session)?, g2);
+    assert!(
+        begin_consent(
+            &mut client,
+            VerifiedAuthorization {
+                authorization_session_id: "after-revoke",
+                ..auth
+            }
+        )
+        .is_err()
+    );
+    let reconnect = VerifiedAuthorization {
+        session: VerifiedIssuerSession {
+            session_id: "new-independent-session",
+            ..session
+        },
+        authorization_session_id: "new-flow",
+        ..auth
+    };
+    let ConsentOffer::Choose(offer) = begin_consent(&mut client, reconnect)? else {
+        panic!("reconnect unavailable");
+    };
+    let renewed = confirm_consent(
+        &mut client,
+        reconnect,
+        &offer.id,
+        &offer.code,
+        &a.connection_id,
+    )?;
+    assert_ne!(renewed.grant_id, g1.grant_id);
+    assert_eq!(
+        resolve_issuer_grant(&mut client, reconnect.session)?,
+        renewed
+    );
+    let peer_authorization = VerifiedAuthorization {
+        session: VerifiedIssuerSession {
+            identity: PEER,
+            session_id: "peer-session",
+            ..session
+        },
+        authorization_session_id: "peer-flow",
+        ..auth
+    };
+    let ConsentOffer::Choose(peer_offer) = begin_consent(&mut client, peer_authorization)? else {
+        panic!("peer consent unavailable");
+    };
+    let peer_grant = confirm_consent(
+        &mut client,
+        peer_authorization,
+        &peer_offer.id,
+        &peer_offer.code,
+        &b.connection_id,
+    )?;
+    assert_eq!(
+        resolve_issuer_grant(&mut client, peer_authorization.session)?,
+        peer_grant
+    );
+    revoke_member(&mut client, &one.workspace_id, OWNER, &peer.member_id)?;
+    assert!(resolve_issuer_grant(&mut client, peer_authorization.session).is_err());
+    let expired = VerifiedAuthorization {
+        session: VerifiedIssuerSession {
+            session_id: "expires",
+            ..session
+        },
+        authorization_session_id: "expired-flow",
+        ..auth
+    };
+    let ConsentOffer::Choose(expired_offer) = begin_consent(&mut client, expired)? else {
+        panic!("expired offer missing");
+    };
+    client.execute("UPDATE managed_bridge.authorization_choices SET expires_at=clock_timestamp()-interval '1 second' WHERE id=$1",&[&expired_offer.id])?;
+    assert!(
+        confirm_consent(
+            &mut client,
+            expired,
+            &expired_offer.id,
+            &expired_offer.code,
+            &a.connection_id
+        )
+        .is_err()
+    );
+    revoke_connection(&mut client, &two.workspace_id, OWNER, &a2.connection_id)?;
+    assert!(resolve_issuer_grant(&mut client, auth2.session).is_err());
+    revoke_host(&mut client, &host)?;
+    assert!(resolve_issuer_grant(&mut client, reconnect.session).is_err());
     Ok(())
 }

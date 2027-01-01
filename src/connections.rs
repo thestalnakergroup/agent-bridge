@@ -23,6 +23,16 @@ pub struct VerifiedConnectionGrant<'a> {
     pub resource: &'a str,
     pub connection_id: &'a str,
     pub expires_at: u64,
+    /// None exists only for trusted offline repository fixtures. The managed
+    /// lab verifier always supplies a signed provider binding.
+    pub provider_binding: Option<ProviderBinding<'a>>,
+}
+
+/// Verified signed grant and issuer-session claims (never a request field).
+#[derive(Clone, Copy)]
+pub struct ProviderBinding<'a> {
+    pub grant_id: &'a str,
+    pub session_id: &'a str,
 }
 
 /// Stable internal authority; a mere reference is not a credential. The
@@ -207,6 +217,9 @@ pub fn resolve_connection(
     let Some(row) = row else {
         bail!("connection unavailable");
     };
+    if let Some(binding) = grant.provider_binding {
+        crate::issuer_consent::check_provider_binding(tx, &workspace_id, grant, binding)?;
+    }
     check_time()?;
     Ok(Connection {
         connection_id: grant.connection_id.to_owned(),

@@ -188,3 +188,59 @@ CREATE TABLE managed_bridge.wake_outbox (
         OR (status IN ('pending','claimed') AND finished_at IS NULL))
 );
 CREATE INDEX managed_wake_pending ON managed_bridge.wake_outbox(available_at,id) WHERE status IN ('pending','claimed');
+
+-- Offline issuer adapter consent contract. These records are not OAuth codes
+-- or refresh tokens; a supported identity provider owns all protocol state,
+-- authentication, PKCE, token issuance and rotation.
+ALTER TABLE managed_bridge.host_clients ADD UNIQUE(id,issuer,client_id,resource);
+ALTER TABLE managed_bridge.connections ADD UNIQUE(workspace_id,id,host_id);
+CREATE TABLE managed_bridge.host_callbacks (
+    host_id TEXT NOT NULL REFERENCES managed_bridge.host_clients(id),
+    redirect_uri TEXT NOT NULL,
+    PRIMARY KEY(host_id,redirect_uri)
+);
+CREATE TABLE managed_bridge.authorization_choices (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES managed_bridge.accounts(id),
+    host_id TEXT NOT NULL,
+    issuer TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    redirect_uri TEXT NOT NULL,
+    authorization_hash BYTEA NOT NULL CHECK(octet_length(authorization_hash)=32),
+    session_hash BYTEA NOT NULL CHECK(octet_length(session_hash)=32),
+    pkce_hash BYTEA NOT NULL CHECK(octet_length(pkce_hash)=32),
+    consent_hash BYTEA NOT NULL UNIQUE CHECK(octet_length(consent_hash)=32),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    expires_at TIMESTAMPTZ NOT NULL,
+    consumed_at TIMESTAMPTZ,
+    UNIQUE(issuer,client_id,authorization_hash),
+    UNIQUE(id,host_id,session_hash),
+    FOREIGN KEY(host_id,issuer,client_id,resource) REFERENCES managed_bridge.host_clients(id,issuer,client_id,resource),
+    FOREIGN KEY(host_id,redirect_uri) REFERENCES managed_bridge.host_callbacks(host_id,redirect_uri)
+);
+CREATE TABLE managed_bridge.authorization_choice_options (
+    choice_id TEXT NOT NULL REFERENCES managed_bridge.authorization_choices(id),
+    connection_id TEXT NOT NULL REFERENCES managed_bridge.connections(id),
+    PRIMARY KEY(choice_id,connection_id)
+);
+CREATE TABLE managed_bridge.issuer_grants (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    connection_id TEXT NOT NULL,
+    host_id TEXT NOT NULL,
+    issuer TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    session_hash BYTEA NOT NULL CHECK(octet_length(session_hash)=32),
+    choice_id TEXT NOT NULL UNIQUE REFERENCES managed_bridge.authorization_choices(id),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    revoked_at TIMESTAMPTZ,
+    -- Critical: same SSO session + fixed issuer/client can never silently
+    -- switch connection or resource. Revocation does not release this key.
+    UNIQUE(issuer,client_id,session_hash),
+    FOREIGN KEY(workspace_id,connection_id,host_id) REFERENCES managed_bridge.connections(workspace_id,id,host_id),
+    FOREIGN KEY(choice_id,host_id,session_hash) REFERENCES managed_bridge.authorization_choices(id,host_id,session_hash),
+    FOREIGN KEY(choice_id,connection_id) REFERENCES managed_bridge.authorization_choice_options(choice_id,connection_id),
+    FOREIGN KEY(host_id,issuer,client_id,resource) REFERENCES managed_bridge.host_clients(id,issuer,client_id,resource)
+);

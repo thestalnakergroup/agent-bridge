@@ -3,6 +3,7 @@
 Never use a production issuer, credentials, managed database, or listener.
 """
 import json
+import hashlib
 import os
 from pathlib import Path
 import secrets
@@ -63,6 +64,7 @@ class ManagedLab(unittest.TestCase):
         self.peer = str(uuid4())
         self.host = str(uuid4())
         self.a, self.b, self.c, self.a2, self.b2 = [str(uuid4()) for _ in range(5)]
+        self.bindings = {c:(str(uuid4()),str(uuid4())) for c in (self.a,self.b,self.c,self.a2,self.b2)}
         with psycopg.connect(self.dburl, hostaddr="127.0.0.1", autocommit=True) as db:
             db.execute(Path("src/workspaces.sql").read_text())
             db.execute("INSERT INTO managed_bridge.workspaces(id) VALUES (%s),(%s)",
@@ -75,6 +77,9 @@ class ManagedLab(unittest.TestCase):
                        (self.workspace,member,self.owner,self.workspace,peer_member,self.peer,self.other_workspace,other_member,self.owner))
             db.execute("INSERT INTO managed_bridge.host_clients(id,issuer,client_id,resource) VALUES(%s,%s,%s,%s)",
                        (self.host,ISS,CLIENT,RESOURCE))
+            callback="https://host.example.invalid/callback"
+            db.execute("INSERT INTO managed_bridge.host_callbacks(host_id,redirect_uri) VALUES(%s,%s)",(self.host,callback))
+
             for conn, ws, m, alias in (
                 (self.a,self.workspace,member,"agent-a"),(self.b,self.workspace,peer_member,"agent-b"),
                 (self.c,self.workspace,member,"agent-c"),(self.a2,self.other_workspace,other_member,"agent-a"),
@@ -82,6 +87,20 @@ class ManagedLab(unittest.TestCase):
             ):
                 db.execute("INSERT INTO managed_bridge.connections(id,workspace_id,member_id,host_id,alias) VALUES(%s,%s,%s,%s,%s)",
                            (conn,ws,m,self.host,alias))
+                # Explicit synthetic adapter fixture. The Rust consent tests
+                # separately exercise the immutable grant creation transaction.
+                grant,sid=self.bindings[conn]
+                choice=str(uuid4())
+                account=self.peer if conn==self.b else self.owner
+                session_hash=hashlib.sha256(sid.encode()).digest()
+                db.execute("INSERT INTO managed_bridge.authorization_choices(id,account_id,host_id,issuer,client_id,resource,redirect_uri,"
+                           "authorization_hash,session_hash,pkce_hash,consent_hash,expires_at,consumed_at) VALUES"
+                           "(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,clock_timestamp()+interval '5 minutes',clock_timestamp())",
+                           (choice,account,self.host,ISS,CLIENT,RESOURCE,callback,secrets.token_bytes(32),session_hash,secrets.token_bytes(32),secrets.token_bytes(32)))
+                db.execute("INSERT INTO managed_bridge.authorization_choice_options(choice_id,connection_id) VALUES(%s,%s)",(choice,conn))
+                db.execute("INSERT INTO managed_bridge.issuer_grants(id,workspace_id,connection_id,host_id,issuer,client_id,resource,session_hash,choice_id)"
+                           " VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)",(grant,ws,conn,self.host,ISS,CLIENT,RESOURCE,session_hash,choice))
+
 
         self.temp = tempfile.TemporaryDirectory(prefix="managed-lab-test-")
         self.addCleanup(self.temp.cleanup)
@@ -124,9 +143,11 @@ class ManagedLab(unittest.TestCase):
 
     def token(self, conn=None, subject="owner", *, claims=None, omit=(), header=None, signer=None):
         now=int(time.time())
+        selected=conn or self.a
+        grant,sid=self.bindings.get(selected,(str(uuid4()),str(uuid4())))
         payload={"iss":ISS,"sub":subject,"aud":RESOURCE,"iat":now-1,"nbf":now-1,
                  "exp":now+120,"scope":"bridge:access","client_id":CLIENT,
-                 "azp":CLIENT,"bridge_connection_id":conn or self.a,**(claims or {})}
+                 "azp":CLIENT,"bridge_connection_id":selected,"bridge_grant_id":grant,"sid":sid,"jti":str(uuid4()),**(claims or {})}
         for key in omit:
             payload.pop(key,None)
         protected={"alg":"RS256","typ":"at+jwt","kid":KID,**(header or {})}
@@ -168,6 +189,8 @@ class ManagedLab(unittest.TestCase):
             self.token(claims={"nbf":now+60}),
             self.token(claims={"token_use":"id"}),
             self.token(omit=("bridge_connection_id",)),
+            self.token(omit=("bridge_grant_id",)),
+            self.token(omit=("sid",)),
             self.token(omit=("client_id",)),
             self.token(omit=("iat",)),
             self.token(omit=("scope",)),
@@ -180,6 +203,10 @@ class ManagedLab(unittest.TestCase):
             self.assertEqual(response.json(),{"error":"lab request unavailable"})
             self.assertNotIn(token,response.text)
         self.assertEqual(self.post("whoami",self.token(self.b)).status_code,403)
+        self.assertEqual(self.post("whoami",self.token(claims={"bridge_connection_id":self.a2})).status_code,403)
+        self.assertEqual(self.post("whoami",self.token(claims={"bridge_grant_id":self.bindings[self.a2][0]})).status_code,403)
+        self.assertEqual(self.post("whoami",self.token(claims={"sid":self.bindings[self.a2][1]})).status_code,403)
+
         self.assertEqual(self.post("whoami",self.token(str(uuid4()))).status_code,403)
         self.assertEqual(self.post("whoami",self.token(claims={"client_id":OTHER_CLIENT,"azp":OTHER_CLIENT})).status_code,403)
         for args in ({"workspace":self.other_workspace},{"connection_id":self.a2},{"bridge_connection_id":self.a2}):
@@ -223,6 +250,22 @@ class ManagedLab(unittest.TestCase):
         self.assertEqual(self.post("read_inbox",b).status_code,403)
         self.assertEqual(self.post("send_message",a,command).status_code,403)
         self.assertEqual(self.post("whoami",a2).status_code,200)
+
+    def test_immutable_issuer_grant_refresh_and_revocation(self):
+        # The synthetic signer models successive access tokens issued by a
+        # provider after refresh, not an actual OAuth refresh endpoint.
+        first=self.token(self.a)
+        refresh=self.token(self.a)
+        self.assertNotEqual(first,refresh)
+        self.assertEqual(self.post("whoami",first).json()["connection_id"],self.a)
+        self.assertEqual(self.post("whoami",refresh).json()["connection_id"],self.a)
+        self.assertEqual(self.post("whoami",self.token(self.a2)).json()["connection_id"],self.a2)
+        with psycopg.connect(self.dburl) as db:
+            db.execute("SELECT id FROM managed_bridge.workspaces WHERE id=%s FOR UPDATE",(self.workspace,))
+            db.execute("UPDATE managed_bridge.issuer_grants SET revoked_at=clock_timestamp() WHERE id=%s",(self.bindings[self.a][0],))
+        self.assertEqual(self.post("whoami",first).status_code,403)
+        self.assertEqual(self.post("whoami",self.token(self.a)).status_code,403)
+        self.assertEqual(self.post("whoami",self.token(self.a2)).status_code,200)
 
     def test_expiry_during_workspace_lock_wait(self):
         with psycopg.connect(self.dburl) as db, ThreadPoolExecutor(max_workers=1) as pool:
