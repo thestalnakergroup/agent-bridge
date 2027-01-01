@@ -5,7 +5,13 @@ edition = "2024"
 description = "Local-first cross-agent message and task broker with MCP and REST interfaces"
 license = "Apache-2.0"
 
+[features]
+default = []
+ses-email = ["dep:aws-config", "dep:aws-sdk-sesv2"]
+
 [dependencies]
+aws-config = { version = "1.15.1", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
+aws-sdk-sesv2 = { version = "1.156.0", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
 anyhow = "1"
 axum = "0.8"
 base64 = "0.22"

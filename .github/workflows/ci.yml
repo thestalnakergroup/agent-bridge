@@ -44,9 +44,10 @@ jobs:
           timeout 30 bash -c 'until [ "$(docker exec "$DB_CONTAINER" psql -U bridge_test -d postgres -Atc "SHOW ssl")" = "on" ]; do sleep 1; done'
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
-      - run: cargo build --locked
+      - run: cargo check --locked --no-default-features
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo test --locked --all-features
+      - run: cargo build --locked --all-features
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
