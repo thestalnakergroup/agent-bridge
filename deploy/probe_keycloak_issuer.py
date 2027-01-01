@@ -31,6 +31,7 @@ class Lab:
         self.env={**os.environ,"BRIDGE_ISSUER_PROBE_CONFIRM":"disposable",
                   "BRIDGE_ISSUER_PROBE_DB":"issuer_probe_"+uuid4().hex}
         self.sessions={}
+        self.lookup_denials=[] # synthetic in-memory evidence, never logged by value
         self.lock=threading.Lock()
         self.options=self.call("create",self.context)
 
@@ -109,7 +110,12 @@ def handler(lab):
                     ctx=json.loads(body)
                     challenge=ctx.pop("challenge",None)
                     check(set(ctx)==set(lab.context) and all(ctx[k]==lab.context[k] for k in ("issuer","subject","client_id","resource")),"unexpected verified context")
-                    result=lab.call("lookup",ctx,**({"challenge":challenge} if challenge is not None else {}))
+                    try:
+                        result=lab.call("lookup",ctx,**({"challenge":challenge} if challenge is not None else {}))
+                    except ProbeFailure:
+                        with lab.lock:
+                            lab.lookup_denials.append((ctx["session_id"],challenge))
+                        raise
                     if result is None:
                         return self.send(204)
                 elif self.path in ("/begin","/confirm"):
@@ -317,7 +323,9 @@ def run_one_step(lab,a,b,origin,auth,exchange,password,keys,issuer,tls):
         else:
             swapped=code_exchange(c,exchange,race,allow_denied=True)
             if swapped is None:
-                print("Cookie substitution after consent denied at code exchange",flush=True)
+                with lab.lock:
+                    reached=(context_b["session_id"],race["challenge"]) in lab.lookup_denials
+                print("Cookie substitution after consent denied at code exchange; substituted final session reached authoritative mapper denial: "+str(reached).lower(),flush=True)
             else:
                 rc,_=verify_access(swapped["access_token"],keys,issuer)
                 gc=lab.call("lookup",rc,challenge=race["challenge"])

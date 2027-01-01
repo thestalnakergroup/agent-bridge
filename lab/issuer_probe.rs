@@ -5,7 +5,8 @@ use agent_bridge::{
     connections::{ProviderBinding, VerifiedConnectionGrant, create_connection, register_host},
     issuer_consent::{
         ConsentOffer, VerifiedAuthorization, VerifiedIssuerSession, begin_consent, confirm_consent,
-        register_callback, resolve_issuer_grant, resolve_issuer_grant_for_code, revoke_issuer_grant,
+        register_callback, resolve_issuer_grant, resolve_issuer_grant_for_code,
+        revoke_issuer_grant,
     },
     managed_data::list_peers,
     workspaces::{VerifiedIdentity, create_workspace, install_schema},
