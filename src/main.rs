@@ -1,6 +1,8 @@
 mod a2a;
 mod broker;
 mod database;
+#[cfg(feature = "ses-email")]
+mod email_wake;
 mod events;
 mod oauth;
 mod observability;
@@ -304,16 +306,41 @@ async fn run(broker_guard: &mut Option<Broker>) -> std::result::Result<(), &'sta
     if backend != "postgres" {
         return Err("storage_configuration");
     }
+    #[cfg(not(feature = "ses-email"))]
+    if std::env::var("BRIDGE_EMAIL_WAKE_ENABLED")
+        .as_deref()
+        .is_ok_and(|v| v != "false")
+    {
+        return Err("email_wake_feature_not_available");
+    }
+    #[cfg(feature = "ses-email")]
+    let email_config = email_wake::Config::load(&agents).map_err(|_| "email_wake_configuration")?;
+    #[cfg(feature = "ses-email")]
+    let email_config = match email_config {
+        Some(config) => {
+            let transport = config.transport().await;
+            Some((config, transport))
+        }
+        None => None,
+    };
     let events_enabled = events::EventService::enabled().map_err(|_| "event_configuration")?;
-    let (broker, event_service) = tokio::task::spawn_blocking(move || {
+    let (broker, event_service, email_service) = tokio::task::spawn_blocking(move || {
         let pool = database::connect()?;
         let event_service = if events_enabled {
             Some(events::EventService::new(pool.clone(), agents.clone())?)
         } else {
             None
         };
+        #[cfg(feature = "ses-email")]
+        let email_service = email_config
+            .map(|(config, transport)| {
+                email_wake::EmailWake::new(pool.clone(), config, &agents, transport)
+            })
+            .transpose()?;
+        #[cfg(not(feature = "ses-email"))]
+        let email_service = ();
         let adapter = PostgresAdapter::new(pool, agents.clone())?;
-        Ok::<_, anyhow::Error>((Broker::new(adapter, agents)?, event_service))
+        Ok::<_, anyhow::Error>((Broker::new(adapter, agents)?, event_service, email_service))
     })
     .await
     .map_err(|_| "database_worker")?
@@ -330,6 +357,12 @@ async fn run(broker_guard: &mut Option<Broker>) -> std::result::Result<(), &'sta
     if let Some(service) = event_service {
         service.start_worker();
     }
+    #[cfg(feature = "ses-email")]
+    if let Some(service) = email_service {
+        service.start_worker();
+    }
+    #[cfg(not(feature = "ses-email"))]
+    let _ = email_service;
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_allowed_hosts(security.hosts())

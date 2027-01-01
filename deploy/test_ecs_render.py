@@ -37,6 +37,34 @@ class TestRender(unittest.TestCase):
         self.assertEqual({x["name"]:x["value"] for x in app["environment"]}["BRIDGE_ALLOW_INSECURE_DB"],"false")
         self.assertTrue(all(c["logConfiguration"]["options"]["mode"]=="non-blocking" for c in (init,app,health)))
 
+    def test_optional_wake_features(self):
+        task_role = "arn:aws:iam::123456789012:role/agent-bridge-task"
+        default = renderer.render(FIXTURE)
+        self.assertEqual({item["name"]:item["value"] for item in default["containerDefinitions"][1]["environment"]}["BRIDGE_EVENTS_ENABLED"], "false")
+        self.assertEqual({item["name"]:item["value"] for item in default["containerDefinitions"][1]["environment"]}["BRIDGE_EMAIL_WAKE_ENABLED"], "false")
+        events_only = renderer.render(dict(FIXTURE, BRIDGE_EVENTS_ENABLED="true"))
+        self.assertNotIn("taskRoleArn", events_only)
+        self.assertNotIn("secrets", events_only["containerDefinitions"][1])
+        staged = renderer.render(dict(FIXTURE, TASK_ROLE_ARN=task_role))
+        self.assertEqual(staged["taskRoleArn"], task_role)
+        self.assertNotIn("secrets", staged["containerDefinitions"][1])
+        enabled = renderer.render(dict(FIXTURE, TASK_ROLE_ARN=task_role, BRIDGE_EVENTS_ENABLED="true", BRIDGE_EMAIL_WAKE_ENABLED="true"))
+        self.assertEqual(enabled["taskRoleArn"], task_role)
+        init, app, health = enabled["containerDefinitions"]
+        flags = {item["name"]:item["value"] for item in app["environment"]}
+        self.assertEqual(flags["BRIDGE_EVENTS_ENABLED"], "true")
+        self.assertEqual(flags["BRIDGE_EMAIL_WAKE_ENABLED"], "true")
+        self.assertEqual(app["secrets"], [{"name":"BRIDGE_EMAIL_WAKE_CONFIG", "valueFrom":FIXTURE["RUNTIME_SECRET_ARN"]+":email_wake_config::"}])
+        self.assertNotIn("secrets", health)
+        self.assertEqual(len(init["secrets"]), 4)
+        for settings in ({"BRIDGE_EMAIL_WAKE_ENABLED":"true"},
+                         {"TASK_ROLE_ARN":FIXTURE["EXECUTION_ROLE_ARN"]},
+                         {"TASK_ROLE_ARN":task_role.replace("123456789012","999999999999")},
+                         {"TASK_ROLE_ARN":"bad"}, {"BRIDGE_EMAIL_WAKE_ENABLED":"yes"},
+                         {"BRIDGE_EVENTS_ENABLED":"TRUE"}):
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                renderer.render(dict(FIXTURE, **settings))
+
     def test_mixed(self):
         out=renderer.render(dict(FIXTURE, AUTH_MODE="mixed"))
         init,app,_=out["containerDefinitions"]

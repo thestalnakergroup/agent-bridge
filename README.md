@@ -276,3 +276,7 @@ Apache-2.0. See LICENSE in the repository.
 ### Optional MCP event notifications
 
 Set `BRIDGE_EVENTS_ENABLED=true` to advertise recipient-scoped MCP Events on the same authenticated endpoint. See [MCP event delivery and wake setup](docs/mcp-events.md) for discovery, subscription, secure callback verification, retry and testing details.
+
+### Optional email wake notifications
+
+If a peer supports inbound email but not MCP Events, the optional SES email wake adapter can notify an explicitly approved fixed mailbox with only message/task IDs. It is disabled by default. See [email wake setup](docs/email-wake.md).

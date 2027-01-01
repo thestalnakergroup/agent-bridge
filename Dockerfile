@@ -2,12 +2,13 @@
 # Matching musl/OpenSSL versions avoid copying a glibc-linked binary into Alpine.
 FROM rust:1.101.0-alpine3.25@sha256:8d4d01b8a90fa378730b35ca7a07c6dae02c95a3b4ca5e4905807206f26ae997 AS build
 WORKDIR /build
-RUN apk upgrade --no-cache && apk add --no-cache build-base pkgconf openssl-dev
-# Dynamically link the distro's patched OpenSSL and musl, not vendored TLS.
+RUN apk upgrade --no-cache && apk add --no-cache build-base pkgconf openssl-dev cmake perl
+# Database and webhook native TLS use the distro OpenSSL and musl.
+# The optional SES SDK uses its Rustls/AWS-LC transport; build tools stay here.
 ENV RUSTFLAGS="-C target-feature=-crt-static"
 COPY Cargo.toml Cargo.lock openapi.json ./
 COPY src/ src/
-RUN cargo build --locked --release
+RUN cargo build --locked --release --features ses-email
 
 FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 RUN apk upgrade --no-cache && apk add --no-cache ca-certificates curl libssl3 libcrypto3 libgcc \
