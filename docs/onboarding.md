@@ -192,3 +192,58 @@ dry run. Local PostgreSQL tests include multiple connections for one member and
 one issuer/subject/client across distinct workspaces, exact client/resource/
 identity matching, missing or invalid selectors, permanent aliases and
 revocation/host disablement races.
+
+## B3. Offline managed data plane (implemented; routes and wakes still pending)
+
+The staged `agent_bridge::managed_data` library carries an explicit verified
+connection grant into every operation, resolves current membership/registered
+host/connection authority inside a READ COMMITTED transaction, and derives
+workspace identity exclusively from that connection record. No endpoint or
+existing storage adapter calls it. Its fresh-schema additions are distinct
+from the current single-workspace tasks/messages tables.
+
+- Peers are active connections in the resolved workspace; discovery returns
+  only connection IDs and aliases. A recipient must be an active connection in
+  the same workspace, different from the caller, with its current registered
+  host locked through the write.
+- Task records and message records are keyed by workspace; composite foreign
+  keys constrain sender/recipient, task associations and request receipt
+  ownership, including task participant-pair consistency. Task listing/history
+  and individual message lookup require the caller to be a participant. A
+  second connection owned by the same human is a distinct principal, not
+  implicitly authorized to read the first connection's conversations.
+- Request IDs are scoped to workspace + sending connection. Identical literal
+  IDs in another principal's namespace are independent, never a cross-principal
+  cache hit or existence leak. A cryptographic fingerprint commits the canonical
+  operation and arguments; mismatching payload under the same key is rejected.
+  Every replay checks current connection and target authority before reading
+  its receipt. A valid retry returns only stable IDs/status, not another
+  principal's message bodies. Terminal state transitions reject fresh requests;
+  a legitimate retry of a past transition returns its original receipt.
+- Requester may cancel a nonterminal task; assigned connection alone can accept,
+  progress, request input, complete, or decline through valid transitions. Task,
+  lifecycle message, cursor advance and receipt are all committed atomically.
+  A failed receipt write cannot advance the inbox or leave a partial task.
+- Inbox numbers are per-recipient, transactionally incremented under the
+  workspace lock. Cursor markers are bound to the exact connection and bounded
+  by its own inbox head; foreign cursors are rejected. Only that connection's
+  messages after the cursor are returned; internal ordering values never
+  disclose global activity counters. Revoked connections cannot read history
+  or replay writes; a still-authorized participant retains their own historical
+  messages with a revoked peer. Retention, deletion and owner administrative
+  access policies are later release requirements.
+
+### Remaining data-plane gates
+
+B3 does not expose REST/MCP/A2A, A2A external task/context identifiers, media,
+webhook subscriptions, event delivery, wake email, provider adapters, audit or
+billing. No event endpoint exists in managed mode; existing single-workspace
+MCP Events/email workers are not tenant-safe substitutes. B4 must establish
+workspace + receiving-connection scope for subscriptions, callbacks, outbox
+rows, attempts, deduplication, cursor and host/membership/connection revocation;
+use content-free signals and validate current authority immediately before
+delivery, with retry/disablement tests. A later runtime must integrate an actual
+verified grant issuer/server-side selector, separate management sessions from
+assistant grants, expose only scoped operations without fallback to legacy
+storage, and exercise REST/MCP/A2A transport contracts and replay boundaries.
+The isolated B3 schema still has no importer or production upgrade path.
