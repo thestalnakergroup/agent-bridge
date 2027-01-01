@@ -129,6 +129,23 @@ pub fn lifecycle(action: &'static str, outcome: &'static str, category: Option<&
       "outcome":outcome,"error_category":category}),
     );
 }
+/// HTTP delivery metadata only. Event IDs are derived from internal random
+/// message IDs and subscription IDs; never log callback URL, secret or payload.
+pub fn event_delivery(
+    action: &'static str,
+    outcome: &'static str,
+    category: Option<&'static str>,
+    event_id: &str,
+    status: Option<u16>,
+    attempt: i32,
+    elapsed: Duration,
+) {
+    emit(
+        json!({"timestamp":timestamp(),"event":"event_delivery","action":action,
+        "outcome":outcome,"error_category":category,"event_id":event_id,"http_status":status,
+        "attempt":attempt,"duration_ms":elapsed.as_millis()}),
+    );
+}
 fn task_observation(action: &str, result: &Value) -> Option<Value> {
     let (id, status) = match action {
         "create_task" | "update_task" => (result["task_id"].as_str()?, result["status"].as_str()?),

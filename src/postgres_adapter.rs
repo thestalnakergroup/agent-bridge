@@ -524,15 +524,15 @@ impl StorageAdapter for PostgresAdapter {
     }
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    struct Fixture {
+    pub(crate) struct Fixture {
         admin: postgres::Client,
         database_name: String,
         config: postgres::Config,
     }
     impl Fixture {
-        fn new() -> Result<Self> {
+        pub(crate) fn new() -> Result<Self> {
             let url = std::env::var("BRIDGE_TEST_DATABASE_URL")
                 .map_err(|_| anyhow::anyhow!("BRIDGE_TEST_DATABASE_URL must point to a disposable local PostgreSQL test database"))?;
             let mut config: postgres::Config = url
@@ -563,7 +563,7 @@ mod tests {
                 config,
             })
         }
-        fn pool(&self) -> Result<DbPool> {
+        pub(crate) fn pool(&self) -> Result<DbPool> {
             crate::database::connect_config(self.config.clone(), true, 2, None)
         }
     }
