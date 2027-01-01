@@ -68,3 +68,72 @@ CREATE TABLE managed_bridge.connections (
     FOREIGN KEY (workspace_id, member_id) REFERENCES managed_bridge.members(workspace_id, id)
 );
 CREATE INDEX managed_connections_member ON managed_bridge.connections (workspace_id, member_id);
+
+-- Offline managed data plane. IDs never scope a lookup without workspace and
+-- connection authority. Foreign keys reject cross-workspace references even
+-- if a future application query omits a validation check.
+ALTER TABLE managed_bridge.connections ADD UNIQUE (workspace_id, id);
+CREATE TABLE managed_bridge.tasks (
+    workspace_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    title TEXT NOT NULL CHECK (char_length(title) BETWEEN 1 AND 160),
+    details TEXT NOT NULL CHECK (char_length(details) BETWEEN 1 AND 8000),
+    status TEXT NOT NULL CHECK (status IN ('pending','accepted','in_progress','needs_input','completed','declined','canceled')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (workspace_id, id),
+    UNIQUE (workspace_id,id,sender,recipient),
+    CHECK (sender <> recipient),
+    FOREIGN KEY (workspace_id,sender) REFERENCES managed_bridge.connections(workspace_id,id),
+    FOREIGN KEY (workspace_id,recipient) REFERENCES managed_bridge.connections(workspace_id,id)
+);
+CREATE TABLE managed_bridge.inbox_heads (
+    workspace_id TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    seq BIGINT NOT NULL CHECK (seq >= 0),
+    PRIMARY KEY (workspace_id,recipient),
+    FOREIGN KEY (workspace_id,recipient) REFERENCES managed_bridge.connections(workspace_id,id)
+);
+CREATE TABLE managed_bridge.messages (
+    workspace_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    recipient_seq BIGINT NOT NULL CHECK (recipient_seq > 0),
+    ordinal BIGINT GENERATED ALWAYS AS IDENTITY,
+    sender TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    task_id TEXT,
+    task_sender TEXT,
+    task_recipient TEXT,
+    kind TEXT NOT NULL CHECK (kind IN ('message','task_requested','task_accepted','task_in_progress','task_needs_input','task_completed','task_declined','task_canceled')),
+    body TEXT NOT NULL CHECK (char_length(body) BETWEEN 1 AND 8000),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (workspace_id,id),
+    UNIQUE (workspace_id,recipient,recipient_seq),
+    UNIQUE (workspace_id,id,sender),
+    CHECK (sender <> recipient),
+    CHECK ((task_id IS NULL AND task_sender IS NULL AND task_recipient IS NULL AND kind='message')
+        OR (task_id IS NOT NULL AND task_sender IS NOT NULL AND task_recipient IS NOT NULL AND
+            ((sender=task_sender AND recipient=task_recipient) OR (sender=task_recipient AND recipient=task_sender)))),
+    FOREIGN KEY (workspace_id,sender) REFERENCES managed_bridge.connections(workspace_id,id),
+    FOREIGN KEY (workspace_id,recipient) REFERENCES managed_bridge.connections(workspace_id,id),
+    FOREIGN KEY (workspace_id,task_id,task_sender,task_recipient) REFERENCES managed_bridge.tasks(workspace_id,id,sender,recipient)
+);
+CREATE INDEX managed_task_history ON managed_bridge.messages(workspace_id,task_id,ordinal);
+CREATE INDEX managed_task_sender ON managed_bridge.tasks(workspace_id,sender,updated_at DESC);
+CREATE INDEX managed_task_recipient ON managed_bridge.tasks(workspace_id,recipient,updated_at DESC);
+CREATE TABLE managed_bridge.requests (
+    workspace_id TEXT NOT NULL,
+    connection_id TEXT NOT NULL,
+    request_id TEXT NOT NULL CHECK (char_length(request_id) BETWEEN 1 AND 128),
+    payload_hash BYTEA NOT NULL CHECK (octet_length(payload_hash)=32),
+    message_id TEXT NOT NULL,
+    task_id TEXT,
+    status TEXT CHECK (status IN ('pending','accepted','in_progress','needs_input','completed','declined','canceled')),
+    PRIMARY KEY(workspace_id,connection_id,request_id),
+    FOREIGN KEY (workspace_id,connection_id) REFERENCES managed_bridge.connections(workspace_id,id),
+    FOREIGN KEY (workspace_id,message_id,connection_id) REFERENCES managed_bridge.messages(workspace_id,id,sender),
+    FOREIGN KEY (workspace_id,task_id) REFERENCES managed_bridge.tasks(workspace_id,id),
+    CHECK ((task_id IS NULL AND status IS NULL) OR task_id IS NOT NULL)
+);
