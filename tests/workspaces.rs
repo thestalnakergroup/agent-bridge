@@ -197,6 +197,11 @@ fn verified_grant<'a>(
         oauth_client_id: HOST_CLIENT,
         resource: RESOURCE,
         connection_id: &connection.connection_id,
+        expires_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600,
     }
 }
 

@@ -312,3 +312,82 @@ audit, retention/cleanup, and actual secure capability/host tests. The existing
 single-workspace MCP Events and SES workers are **not** connected to these
 managed records. No callback/email is sent by B4; there is still no managed
 runtime route or production importer.
+
+## B5. Strict managed REST lab (implemented; not a public managed mode)
+
+A separate, opt-in `managed-lab` Cargo feature builds
+`agent-bridge-managed-lab`. The existing `agent-bridge` binary, its static
+subject mappings, deployed container build and auth configuration remain
+unchanged. The lab listens **only** on loopback, rejects nonlocal Host,
+browser Origin and forwarding headers, requires explicitly synthetic reserved
+`.invalid` or `.test` issuer and resource domains, and only connects to a
+pre-installed disposable PostgreSQL database named `managed_lab_<random hex>`
+using the loopback synthetic `bridge_test` user. No startup schema creation,
+legacy import, production configuration or protected-resource registration is
+performed. The lab must never be reverse-proxied or exposed; this is a local
+acceptance fixture, not a deployment manifest.
+
+The independent resource-server verifier pins an operator-provided public
+JWKS (RS256, public keys only, no token-sourced JWK/URL), requires JWT access
+token type `at+jwt`, exact issuer and singleton resource audience, stable
+subject, `bridge:access` scope, valid temporal claims and a maximum five-minute
+lifetime. `client_id` must be explicitly allowed; if `azp` exists it must
+agree. The signed custom `bridge_connection_id` claim must be a canonical
+non-nil UUID. Missing or altered identity, issuer, client, scope, audience,
+selector, ID/session token type or signing key fails closed. A valid JWT is
+not yet Bridge authorization: the database resolves that exact issuer,
+subject, client, resource and signed selector against a current connection,
+member and registered host in the transaction of each operation. Expiry is
+rechecked after acquiring the workspace lock, so a request delayed across
+expiration cannot use stale authority. Invalid access and database/user
+denials yield generic errors; the lab retains no raw bearer token in its
+identity result or logs.
+
+Supported lab REST calls are `POST /api/v1/{whoami,list_peers,read_inbox,
+send_message,create_task,update_task,get_task,list_tasks}`. Request fields
+are strict and there is no caller-supplied workspace or authority selector.
+Recipient IDs are target references scoped by the verified actor; cursor
+markers are scoped by that same connection. PostgreSQL work runs on bounded
+blocking worker threads with local connection and lock/statement timeouts.
+There is no MCP/A2A route, subscription management, wake delivery, user
+registration, management UI or actual identity-provider login flow.
+
+### Reproducing the synthetic acceptance test
+
+```sh
+cargo build --locked --features managed-lab
+# Use the same fresh local disposable PG17 bridge_test/postgres fixture as CI:
+export BRIDGE_TEST_DATABASE_URL='postgresql://bridge_test:bridge_test@127.0.0.1:5432/postgres?sslmode=disable'
+python -m unittest discover -s tests -p 'test_managed_lab.py' -v
+```
+
+The test creates a randomly named lab database, installs the staged schema,
+seeds only synthetic identities/connections, generates disposable RSA keys in
+memory and starts the separate lab binary with `BRIDGE_MANAGED_LAB_ENABLE=true`,
+`BRIDGE_MANAGED_LAB_ISSUER`, `BRIDGE_MANAGED_LAB_RESOURCE`,
+`BRIDGE_MANAGED_LAB_CLIENTS`, `BRIDGE_MANAGED_LAB_JWKS`,
+`BRIDGE_MANAGED_LAB_DB_URL` and `BRIDGE_MANAGED_LAB_PORT`. It exercises
+signed token negatives, cross-tenant HTTP operations, replay/revocation and
+expiration while waiting on a database lock. All fixtures are removed and
+nothing contacts an actual issuer, host, provider, or deployment. CI builds
+all features and runs this test; production image builds only the existing
+`ses-email` feature and does not include the lab binary.
+
+### Issuer and host binding remain a release gate
+
+The test issuer signs the selector only as a synthetic fixture. No actual
+issuer mapper, OAuth grant binding or supported host flow has been implemented.
+A production issuer must issue `bridge_connection_id` only after independent
+member consent to that specific connection and server-side grant binding, and
+must retain the same binding on refresh and reconnect. Never populate it from
+a raw user query parameter, editable profile attribute, client metadata, email,
+or generic static subject/alias mapper; one human may have multiple connections
+for the same OAuth client. The exact host must support a secure mechanism for
+that grant selection. Standard OAuth and a valid token with only issuer,
+subject and authorized party are insufficient. Do not advertise managed
+ChatGPT/Muse/no-secret setup until fresh real host-flow tests verify consent,
+refresh, immediate revocation and cross-tenant separation. Next increments
+must build a real management/issuer consent-and-grant mechanism, supported
+MCP/A2A transport paths, production-grade TLS/database role isolation, audit,
+protected wake dispatch, quotas/billing and a verified migration rehearsal
+before any public exposure or pilot data cutover.
