@@ -105,7 +105,8 @@ def is_callback(url):
 
 
 def browser_code(browser, origin, auth_endpoint, password, *, require_consent=False,
-                 bridge_choice=None, require_bridge_consent=False, expect_denied=False):
+                 bridge_choice=None, require_bridge_consent=False, expect_denied=False,
+                 force_consent=False, on_stock_consent=None, allow_denied_after_hook=False):
     verifier = b64(secrets.token_bytes(48))
     challenge = b64(hashlib.sha256(verifier.encode()).digest())
     state, nonce = b64(secrets.token_bytes(24)), b64(secrets.token_bytes(24))
@@ -114,14 +115,19 @@ def browser_code(browser, origin, auth_endpoint, password, *, require_consent=Fa
         "scope": "openid " + SCOPE, "resource": RESOURCE,
         "state": state, "nonce": nonce,
         "code_challenge": challenge, "code_challenge_method": "S256",
+        **({"prompt":"consent"} if force_consent else {}),
     })
     consent_seen = False
     bridge_seen = False
+    hook_seen = False
     for _ in range(14):
         if response.is_redirect:
             target = urljoin(str(response.url), response.headers.get("location", ""))
             if is_callback(target):
                 query = parse_qs(urlsplit(target).query)
+                if allow_denied_after_hook and hook_seen and "error" in query and "code" not in query:
+                    check(query.get("state")==[state],"denial state mismatch")
+                    return None
                 if expect_denied:
                     check(query.get("state") == [state] and "error" in query and "code" not in query,
                           "expected authorization denial")
@@ -138,6 +144,8 @@ def browser_code(browser, origin, auth_endpoint, password, *, require_consent=Fa
                         "authorization_fixture_id":str(uuid4())}
             response = browser.get(provider_url(target, origin))
             continue
+        if allow_denied_after_hook and hook_seen and response.status_code in (400,403):
+            return None
         if expect_denied and response.status_code in (400, 403):
             check(not require_bridge_consent or bridge_seen,"denial did not exercise provider choice")
             return None
@@ -161,6 +169,10 @@ def browser_code(browser, origin, auth_endpoint, password, *, require_consent=Fa
         elif consent:
             check(consent["method"] == "post" and consent["action"], "unexpected provider consent form")
             consent_seen = True
+            if on_stock_consent is not None and not hook_seen:
+                check(bridge_seen,"substitution must happen after Bridge confirmation")
+                on_stock_consent(browser)
+                hook_seen = True
             response = browser.post(provider_url(urljoin(str(response.url),consent["action"]),origin),
                                     data={**consent["hidden"],"accept":"yes"})
         else:
@@ -168,12 +180,15 @@ def browser_code(browser, origin, auth_endpoint, password, *, require_consent=Fa
     raise ProbeFailure("authorization exceeded redirect/form limit")
 
 
-def code_exchange(browser, endpoint, auth, *, verifier=None, expect_success=True):
+def code_exchange(browser, endpoint, auth, *, verifier=None, expect_success=True, allow_denied=False):
     response = browser.post(endpoint, data={
         "grant_type": "authorization_code","client_id": CLIENT,"redirect_uri": CALLBACK,
         "code": auth["code"],"code_verifier": auth["verifier"] if verifier is None else verifier,
         "resource": RESOURCE,
     })
+    if allow_denied and response.status_code >= 400:
+        check("access_token" not in response.json(),"denial returned access token")
+        return None
     if not expect_success:
         check(response.status_code >= 400 and "access_token" not in response.json(),
               "invalid or reused authorization code unexpectedly produced access")

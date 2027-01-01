@@ -5,7 +5,7 @@ use agent_bridge::{
     connections::{ProviderBinding, VerifiedConnectionGrant, create_connection, register_host},
     issuer_consent::{
         ConsentOffer, VerifiedAuthorization, VerifiedIssuerSession, begin_consent, confirm_consent,
-        register_callback, resolve_issuer_grant, revoke_issuer_grant,
+        register_callback, resolve_issuer_grant, resolve_issuer_grant_for_code, revoke_issuer_grant,
     },
     managed_data::list_peers,
     workspaces::{VerifiedIdentity, create_workspace, install_schema},
@@ -125,6 +125,9 @@ fn run() -> Result<Value> {
     match r.op.as_str() {
         "create" => {
             install_schema(&mut db)?;
+            // Fixture-only invariant: a code challenge can identify at most
+            // one consent attempt for this issuer/client, even after revoke.
+            db.batch_execute("CREATE UNIQUE INDEX issuer_probe_unique_pkce ON managed_bridge.authorization_choices(issuer,client_id,pkce_hash)")?;
             let host = register_host(&mut db, &c.issuer, &c.client_id, &c.resource)?;
             register_callback(&mut db, &host, callback)?;
             let mut options = vec![];
@@ -144,7 +147,12 @@ fn run() -> Result<Value> {
             if !exists {
                 return Ok(Value::Null);
             }
-            Ok(selection(resolve_issuer_grant(&mut db, c.session())?))
+            let resolved = if let Some(challenge) = r.challenge.as_deref() {
+                resolve_issuer_grant_for_code(&mut db, c.session(), challenge)?
+            } else {
+                resolve_issuer_grant(&mut db, c.session())?
+            };
+            Ok(selection(resolved))
         }
         "begin" => {
             let ConsentOffer::Choose(o) = begin_consent(&mut db, auth()?)? else {

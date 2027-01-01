@@ -107,8 +107,9 @@ def handler(lab):
                 if self.path=="/lookup":
                     check(secrets.compare_digest(self.headers.get("Authorization",""),"Bearer "+lab.secret),"fixture service auth")
                     ctx=json.loads(body)
+                    challenge=ctx.pop("challenge",None)
                     check(set(ctx)==set(lab.context) and all(ctx[k]==lab.context[k] for k in ("issuer","subject","client_id","resource")),"unexpected verified context")
-                    result=lab.call("lookup",ctx)
+                    result=lab.call("lookup",ctx,**({"challenge":challenge} if challenge is not None else {}))
                     if result is None:
                         return self.send(204)
                 elif self.path in ("/begin","/confirm"):
@@ -282,6 +283,48 @@ def run_one_step(lab,a,b,origin,auth,exchange,password,keys,issuer,tls):
     check(grant_b and grant_b["connection_id"]==lab.options[1]["connection"],"second selection wrong")
     verify_bound(tb["access_token"],keys,issuer,context_b,grant_b)
     rb=refresh(b,exchange,tb);verify_bound(rb["access_token"],keys,issuer,context_b,grant_b)
+    check(lab.call("lookup",context_a,challenge=first["challenge"])==grant_a,"code-specific valid binding denied")
+    try: lab.call("lookup",context_b,challenge=first["challenge"])
+    except ProbeFailure: pass
+    else: raise ProbeFailure("wrong authorization challenge admitted another active session")
+    # No repeat of a challenge for another authorization, even when both
+    # accounts/connection choices would otherwise independently be valid.
+    fresh={**context_a,"session_id":str(uuid4())}
+    try: lab.call("begin",fresh,auth_id=str(uuid4()),challenge=first["challenge"])
+    except ProbeFailure: pass
+    else: raise ProbeFailure("historical challenge reused across sessions")
+    print("Authoritative code-specific challenge mismatch and cross-session challenge reuse denied",flush=True)
+
+    # Deliberately substitute B's existing identity cookie into fresh C
+    # after C's provider choice succeeded but before final stock consent.
+    # Provider might reject the changed cookie, preserve C's original
+    # session, or attach B; the last case MUST be denied at code mapping.
+    import copy
+    attempted=[]
+    def substitute(browser):
+        for cookie in b.cookies.jar:
+            if cookie.name in ("KEYCLOAK_IDENTITY","KEYCLOAK_SESSION"):
+                browser.cookies.jar.set_cookie(copy.copy(cookie))
+                attempted.append(cookie.name)
+        check("KEYCLOAK_IDENTITY" in attempted,"existing verified identity cookie missing")
+    with httpx.Client(verify=tls,trust_env=False,follow_redirects=False,timeout=15) as c:
+        race=browser_code(c,origin,auth,password,bridge_choice=lab.options[0]["connection"],
+            require_bridge_consent=True,force_consent=True,on_stock_consent=substitute,
+            allow_denied_after_hook=True)
+        check(bool(attempted),"cookie substitution not exercised")
+        if race is None:
+            print("Cookie substitution at final consent rejected by provider",flush=True)
+        else:
+            swapped=code_exchange(c,exchange,race,allow_denied=True)
+            if swapped is None:
+                print("Cookie substitution after consent denied at code exchange",flush=True)
+            else:
+                rc,_=verify_access(swapped["access_token"],keys,issuer)
+                gc=lab.call("lookup",rc,challenge=race["challenge"])
+                check(rc["session_id"] not in (context_a["session_id"],context_b["session_id"])
+                    and gc["connection_id"]==lab.options[0]["connection"],"cookie substitution misbound existing grant")
+                verify_bound(swapped["access_token"],keys,issuer,rc,gc)
+                print("Provider preserved original newly consented session despite cookie substitution",flush=True)
     browser_code(a,origin,auth,password,bridge_choice=lab.options[1]["connection"],expect_denied=True)
     old=refresh(a,exchange,ra);verify_bound(old["access_token"],keys,issuer,context_a,grant_a)
     with httpx.Client(verify=tls,trust_env=False,follow_redirects=False,timeout=15) as negative:

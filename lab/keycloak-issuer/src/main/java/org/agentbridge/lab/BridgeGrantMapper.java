@@ -54,9 +54,32 @@ public final class BridgeGrantMapper extends AbstractOIDCProtocolMapper implemen
             if (issuer == null || !issuer.startsWith("https://127.0.0.1:") || subject == null || sid == null) {
                 throw new IllegalStateException();
             }
-            String json = JsonSerialization.writeValueAsString(Map.of(
+            Map<String,String> input = new java.util.HashMap<>(Map.of(
                 "issuer",issuer,"subject",subject,"client_id",client,
                 "session_id",sid,"resource","https://bridge.example.invalid/mcp"));
+            if ("true".equals(System.getenv("BRIDGE_LAB_ONE_STEP"))) {
+                // AuthorizationCodeGrantType 26.8.4 verifies PKCE against
+                // parsed codeData before creating the token response and
+                // invoking protocol mappers. Only these provider-validated
+                // code and refresh flows are allowed in strict lab mode.
+                var form = session.getContext().getHttpRequest().getDecodedFormParameters();
+                if (form.get("grant_type") == null || form.get("grant_type").size()!=1)
+                    throw new IllegalStateException();
+                var type = form.getFirst("grant_type");
+                if ("authorization_code".equals(type)) {
+                    if (form.get("code_verifier")==null || form.get("code_verifier").size()!=1)
+                        throw new IllegalStateException();
+                    var verifier = form.getFirst("code_verifier");
+                    if (verifier == null || !verifier.matches("[A-Za-z0-9._~-]{43,128}"))
+                        throw new IllegalStateException();
+                    var digest = java.security.MessageDigest.getInstance("SHA-256")
+                        .digest(verifier.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                    input.put("challenge",java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(digest));
+                } else if (!"refresh_token".equals(type)) {
+                    throw new IllegalStateException();
+                }
+            }
+            String json = JsonSerialization.writeValueAsString(input);
             HttpResponse<String> response = HTTP.send(HttpRequest.newBuilder(uri)
                 .timeout(Duration.ofSeconds(8)).header("Content-Type","application/json")
                 .header("Authorization","Bearer "+secret)

@@ -251,6 +251,34 @@ pub fn resolve_issuer_grant(
     client: &mut Client,
     s: VerifiedIssuerSession<'_>,
 ) -> Result<GrantSelection> {
+    resolve_issuer_grant_inner(client, s, None)
+}
+
+/// Code exchange only: provider already validated S256 against the parsed
+/// authorization code. The challenge must be unique per issuer/client across
+/// consent attempts (the disposable provider lab installs this invariant).
+/// Verify that the actual final provider session is also the session whose
+/// consent was tied to this code's challenge. Refresh uses the normal lookup.
+pub fn resolve_issuer_grant_for_code(
+    client: &mut Client,
+    s: VerifiedIssuerSession<'_>,
+    pkce_s256_challenge: &str,
+) -> Result<GrantSelection> {
+    ensure!(
+        pkce_s256_challenge.len() == 43
+            && URL_SAFE_NO_PAD
+                .decode(pkce_s256_challenge)
+                .is_ok_and(|b| b.len() == 32 && URL_SAFE_NO_PAD.encode(b) == pkce_s256_challenge),
+        "invalid provider code context"
+    );
+    resolve_issuer_grant_inner(client, s, Some(pkce_s256_challenge))
+}
+
+fn resolve_issuer_grant_inner(
+    client: &mut Client,
+    s: VerifiedIssuerSession<'_>,
+    code_challenge: Option<&str>,
+) -> Result<GrantSelection> {
     validate_session(s)?;
     let mut tx = client.transaction()?;
     let session_hash = hash(s.session_id);
@@ -270,6 +298,18 @@ pub fn resolve_issuer_grant(
     };
     lock_workspace(&mut tx, &workspace)?;
     check_active(&mut tx, &workspace, s, &selection)?;
+    if let Some(challenge) = code_challenge {
+        ensure!(
+            tx.query_one(
+                "SELECT EXISTS(SELECT 1 FROM managed_bridge.issuer_grants g
+                 JOIN managed_bridge.authorization_choices ch ON ch.id=g.choice_id
+                 WHERE g.id=$1 AND g.workspace_id=$2 AND ch.pkce_hash=$3)",
+                &[&selection.grant_id, &workspace, &hash(challenge)],
+            )?
+            .get::<_, bool>(0),
+            "grant unavailable"
+        );
+    }
     tx.commit()?;
     Ok(selection)
 }
