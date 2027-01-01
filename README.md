@@ -272,3 +272,7 @@ Official reference: [MCP Rust SDK](https://github.com/modelcontextprotocol/rust-
 ## License
 
 Apache-2.0. See LICENSE in the repository.
+
+### Optional MCP event notifications
+
+Set `BRIDGE_EVENTS_ENABLED=true` to advertise recipient-scoped MCP Events on the same authenticated endpoint. See [MCP event delivery and wake setup](docs/mcp-events.md) for discovery, subscription, secure callback verification, retry and testing details.
