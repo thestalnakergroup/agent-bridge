@@ -2,11 +2,13 @@
 name = "agent-bridge"
 version = "0.1.0"
 edition = "2024"
+default-run = "agent-bridge"
 description = "Local-first cross-agent message and task broker with MCP and REST interfaces"
 license = "Apache-2.0"
 
 [features]
 default = []
+managed-lab = []
 ses-email = ["dep:aws-config", "dep:aws-sdk-sesv2"]
 
 [dependencies]
@@ -32,3 +34,14 @@ subtle = "2"
 sha2 = "0.11"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
+
+
+[[bin]]
+name = "agent-bridge-managed-lab"
+path = "src/bin/agent-bridge-managed-lab.rs"
+required-features = ["managed-lab"]
+
+[[bin]]
+name = "agent-bridge-issuer-probe"
+path = "lab/issuer_probe.rs"
+required-features = ["managed-lab"]

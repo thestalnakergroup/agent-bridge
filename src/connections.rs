@@ -22,6 +22,17 @@ pub struct VerifiedConnectionGrant<'a> {
     pub oauth_client_id: &'a str,
     pub resource: &'a str,
     pub connection_id: &'a str,
+    pub expires_at: u64,
+    /// None exists only for trusted offline repository fixtures. The managed
+    /// lab verifier always supplies a signed provider binding.
+    pub provider_binding: Option<ProviderBinding<'a>>,
+}
+
+/// Verified signed grant and issuer-session claims (never a request field).
+#[derive(Clone, Copy)]
+pub struct ProviderBinding<'a> {
+    pub grant_id: &'a str,
+    pub session_id: &'a str,
 }
 
 /// Stable internal authority; a mere reference is not a credential. The
@@ -148,6 +159,14 @@ pub fn resolve_connection(
     tx: &mut Transaction<'_>,
     grant: VerifiedConnectionGrant<'_>,
 ) -> Result<Connection> {
+    let check_time = || -> Result<()> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        ensure!(grant.expires_at > now, "connection unavailable");
+        Ok(())
+    };
+    check_time()?;
     validate_identity(grant.identity)?;
     validate_client(grant.identity.issuer, grant.oauth_client_id, grant.resource)?;
     ensure!(
@@ -176,6 +195,7 @@ pub fn resolve_connection(
     };
     let workspace_id: String = candidate.get(0);
     lock_workspace(tx, &workspace_id)?;
+    check_time()?;
     let row = tx.query_opt(
         "SELECT c.member_id,c.alias FROM managed_bridge.connections c
          JOIN managed_bridge.members m ON m.workspace_id = c.workspace_id AND m.id = c.member_id
@@ -197,6 +217,10 @@ pub fn resolve_connection(
     let Some(row) = row else {
         bail!("connection unavailable");
     };
+    if let Some(binding) = grant.provider_binding {
+        crate::issuer_consent::check_provider_binding(tx, &workspace_id, grant, binding)?;
+    }
+    check_time()?;
     Ok(Connection {
         connection_id: grant.connection_id.to_owned(),
         workspace_id,

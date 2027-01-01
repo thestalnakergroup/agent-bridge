@@ -348,6 +348,7 @@ fn append(
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
         &[&actor.workspace_id,&message_id,&seq,&actor.connection_id,&recipient,&task_id,&task_sender,&task_recipient,&kind,&body],
     )?;
+    crate::managed_wakes::enqueue_for_message(tx, &actor.workspace_id, recipient, &message_id)?;
     Ok(message_id)
 }
 
